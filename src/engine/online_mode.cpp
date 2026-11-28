@@ -111,6 +111,22 @@ Result<ExecutionOutcome> OnlineMode::ExecuteWithOutcome(const DefragPlan& plan,
         return Result<ExecutionOutcome>::Success(std::move(outcome));
     }
 
+    // Nothing to do. Returning before the journal is opened keeps a no-op run from
+    // rotating the previous operation's journal: "the journal from an earlier
+    // operation was archived (different plan)" printed by a run that planned no
+    // moves at all reads as if something had changed when nothing had.
+    if (plan.moves.empty()) {
+        ProgressSnapshot snap{};
+        snap.state = volume_.IsSimulation() ? OperationState::Demo : OperationState::Idle;
+        snap.mode = plan.mode;
+        snap.volumeId = plan.volumeId;
+        snap.percentComplete = 100.0;
+        snap.statusKey = "IDS_NOTHING_TO_DO";
+        snap.isSimulation = volume_.IsSimulation();
+        sink.OnSnapshot(snap);
+        return Result<ExecutionOutcome>::Success(std::move(outcome));
+    }
+
     // Re-check preflight & SSD fail-closed gate right before any write
     auto pfRes = volume_.Preflight(isElevated_, policy_.Config().fullDefragThresholdPct);
     if (!pfRes) return Result<ExecutionOutcome>::Failure(pfRes.Error());
@@ -162,6 +178,10 @@ Result<ExecutionOutcome> OnlineMode::ExecuteWithOutcome(const DefragPlan& plan,
         auto app = journal.Append(begin, true);
         if (!app) return Result<ExecutionOutcome>::Failure(app.Error());
     }
+
+    // Set when a Tier-1 $MFT move fails: the strategy degrades to Tier 2 and no
+    // further metadata is written (P5-T02 acceptance 4).
+    bool mftDowngraded = false;
 
     const auto startTime = std::chrono::steady_clock::now();
     auto lastPublish = startTime;
@@ -220,6 +240,43 @@ Result<ExecutionOutcome> OnlineMode::ExecuteWithOutcome(const DefragPlan& plan,
         }
         if (skippedSteps.count(m.stepIndex) > 0) {
             outcome.stepsSkipped += 1;
+            continue;
+        }
+
+        // $MFTMirr is never moved (P5-T02 acceptance 2). The planner never selects
+        // it and the policy gate rejects metadata files, but the executor is the
+        // last line of defence: a hand-built plan that names the mirror is refused
+        // here rather than trusted to have been filtered twice already.
+        if (m.fileId == kMftMirrFileId) {
+            JournalRecord skipRec{};
+            skipRec.sequence = seq++;
+            skipRec.opId = opId;
+            skipRec.type = JournalRecordType::Skip;
+            skipRec.stepIndex = m.stepIndex;
+            skipRec.fileId = m.fileId;
+            skipRec.extraCode = static_cast<std::uint32_t>(SkipReason::MftSafeguardAbort);
+            skipRec.planHash = plan.planHash;
+            skipRec.volumeSerial = geom.volumeSerialNumber;
+            (void)journal.Append(skipRec, false);
+            outcome.stepsSkipped += 1;
+            outcome.runtimeSkips.push_back({m.fileId, m.fileName, SkipReason::MftSafeguardAbort});
+            LogEvent ev{};
+            ev.level = LogLevel::Error;
+            ev.opId = plan.planId;
+            ev.volumeId = plan.volumeId;
+            ev.errorCode = ErrorCode::E_MOVE_MFT_UNAVAILABLE;
+            ev.stage = ErrorStage::Move;
+            ev.messageKey = "IDS_MFT_SKIPPED";
+            logger_.Log(ev);
+            sink.OnEvent(ev);
+            continue;
+        }
+
+        // After a Tier-1 downgrade no further metadata is written: the remaining
+        // $MFT steps are skipped and reported instead of attempted.
+        if (mftDowngraded && m.isMftMove) {
+            outcome.stepsSkipped += 1;
+            outcome.runtimeSkips.push_back({m.fileId, m.fileName, SkipReason::MftSafeguardAbort});
             continue;
         }
 
@@ -286,6 +343,24 @@ Result<ExecutionOutcome> OnlineMode::ExecuteWithOutcome(const DefragPlan& plan,
         auto intentRes = journal.Append(intent, true);
         if (!intentRes) return Result<ExecutionOutcome>::Failure(intentRes.Error());
 
+        if (m.isMftMove) {
+            // P5-T02 acceptance 3: a checkpoint before *every* $MFT extent, not on
+            // the 30-second timer. Tier 1 plans a handful of extents, so the extra
+            // flush costs nothing measurable and makes the recovery point exact.
+            auto cpRes = journal.Commit();
+            if (!cpRes) return Result<ExecutionOutcome>::Failure(cpRes.Error());
+            outcome.mftCheckpoints += 1;
+            LogEvent cp{};
+            cp.level = LogLevel::Info;
+            cp.opId = plan.planId;
+            cp.volumeId = plan.volumeId;
+            cp.stage = ErrorStage::Move;
+            cp.clusters = m.clusterCount;
+            cp.messageKey = "IDS_MFT_TIER1_CHECKPOINT";
+            logger_.Log(cp);
+            sink.OnEvent(cp);
+        }
+
         // Single serialised move with bounded retry
         MoveResult mr{};
         ErrorCode mappedErr = ErrorCode::Ok;
@@ -313,10 +388,34 @@ Result<ExecutionOutcome> OnlineMode::ExecuteWithOutcome(const DefragPlan& plan,
                 return Result<ExecutionOutcome>::Failure(MakeError(ErrorCode::E_INTERNAL_VOLUME_REMOVED, plan.volumeId, m.fileId));
             }
 
-            // MFT safeguard (P5-T06): any failure on an MFT move aborts further metadata writes
+            // P5-T02 acceptance 4: an unexpected error on a metadata move downgrades
+            // the strategy instead of aborting the run. Nothing was written for this
+            // extent (the ioctl failed), and Tier 2 never writes to $MFT at all, so
+            // no user data is at risk. A *verification* mismatch is a different
+            // matter and still aborts - see below.
             if (m.isMftMove) {
-                (void)journal.Seal();
-                return Result<ExecutionOutcome>::Failure(MakeError(ErrorCode::E_MOVE_MFT_UNAVAILABLE, plan.volumeId, m.fileId));
+                // The journal stays open: the run continues (nothing else is moved,
+                // but the remaining steps are recorded as skipped), and a sealed
+                // journal would reject those appends and turn a downgrade into a
+                // hard failure.
+                mftDowngraded = true;
+                outcome.mftTierOutcome = MftTierOutcome::Tier1DowngradedToTier2;
+                outcome.stepsSkipped += 1;
+                outcome.runtimeSkips.push_back({m.fileId, m.fileName, SkipReason::MftSafeguardAbort});
+
+                LogEvent ev{};
+                ev.level = LogLevel::Error;
+                ev.opId = plan.planId;
+                ev.volumeId = plan.volumeId;
+                ev.errorCode = mappedErr;
+                ev.stage = ErrorStage::Move;
+                ev.clusters = m.clusterCount;
+                ev.messageKey = "IDS_MFT_TIER1_DOWNGRADED";
+                ev.arguments = {HashPathForPrivacy(m.fileName)};
+                logger_.Log(ev);
+                sink.OnEvent(ev);
+                publishProgress(m.fileId, m.targetLcn, "IDS_MFT_TIER1_DOWNGRADED", true);
+                continue;
             }
 
             const SkipReason sr = mr.suggestedSkip != SkipReason::None ? mr.suggestedSkip : SkipReason::IoError;
@@ -388,6 +487,7 @@ Result<ExecutionOutcome> OnlineMode::ExecuteWithOutcome(const DefragPlan& plan,
         outcome.stepsVerified += 1;
         outcome.clustersMoved += m.clusterCount;
         outcome.bytesMoved += m.clusterCount * geom.bytesPerCluster;
+        if (m.isMftMove) outcome.mftExtentsMoved += 1;
         movesSinceCheckpoint += 1;
 
         const auto now = std::chrono::steady_clock::now();

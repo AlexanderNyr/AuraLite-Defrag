@@ -9,6 +9,9 @@
 #include "core/logger.hpp"
 #include "core/strings.hpp"
 #include "engine/journal.hpp"
+#include "engine/mft_strategy.hpp"
+#include "interfaces/mft_report.hpp"
+#include "reporting/map_categories.hpp"
 #include "engine/operation_controller.hpp"
 #include "engine/planner.hpp"
 #include "engine/policy_gate.hpp"
@@ -613,6 +616,434 @@ void TestCsvInjectionSafetyAndStatistics() {
     CHECK(hist.bins[1] == 1);
     const auto top = StatisticsEngine::ComputeTopN(snap, 10);
     CHECK(top.size() == 1 && top[0].id == 11);
+}
+
+
+// --- P5-T02..T05: tiered $MFT strategy -------------------------------------
+
+
+// --- P5-T01: MFT report and map categories ---------------------------------
+
+void TestMftReportFieldsAndZoneAccounting() {
+    ScenarioSpec sc{};
+    sc.id = "MFT-REPORT";
+    sc.seed = 4711;
+    sc.clusters = 8192;
+    sc.fileCount = 40;
+    sc.extentsPerFile = 3;
+    sc.sizeMinClusters = 6;
+    sc.sizeMaxClusters = 12;
+    sc.freeTargetPct = 40.0;
+    sc.mftFragments = 4;
+    sc.zonePct = 12.5;
+    sc.occupiedByUserFilesPct = 35.0;
+    sc.mftRecordCount = 4096;
+    sc.mftInUseRecords = 1500;
+
+    auto emuRes = BuildEmulatorFromScenario(sc);
+    CHECK(emuRes.Ok());
+    auto& emu = *emuRes.Value();
+
+    PolicyGate policy;
+    StructuredLogger logger;
+    NullProgressSink sink;
+    OperationController ctrl(policy, logger);
+    CancelToken tok;
+    auto snapRes = ctrl.Analyze(emu, emu, sink, tok);
+    CHECK(snapRes.Ok());
+
+    const MftReport rep = BuildMftReport(snapRes.Value());
+
+    // All six field groups have something to say (P5-T01 acceptance 1).
+    CHECK(rep.complete());
+    CHECK(rep.fragmentCount == snapRes.Value().mftInfo.fragmentCount);
+    CHECK(rep.fragmentCount == snapRes.Value().mftInfo.mftExtents.size());
+    CHECK(rep.mirrorStartLcn > 0);
+    CHECK(!rep.mirrorMovable);
+    CHECK(rep.totalRecords == 4096);
+    CHECK(rep.inUseRecords == 1500);
+    CHECK(rep.freeRecords == 4096 - 1500);
+
+    ClusterCount mftClusters = 0;
+    for (const auto& e : snapRes.Value().mftInfo.mftExtents) mftClusters += e.clusterCount;
+    CHECK(rep.mftClusters == mftClusters);
+
+    // The three zone measurements sum exactly to the zone (P5-T01 acceptance 3).
+    CHECK(rep.zoneTotalClusters > 0);
+    CHECK(rep.zoneAccountingExact);
+    CHECK(rep.zoneFreeClusters + rep.zoneMftClusters + rep.zoneUserClusters == rep.zoneTotalClusters);
+    CHECK(rep.zoneUserClusters > 0); // the scenario puts user files in the zone
+    CHECK(rep.zoneFreePct >= 0.0 && rep.zoneFreePct <= 100.0);
+}
+
+void TestMapCategoriesCoverEveryCluster() {
+    ScenarioSpec sc{};
+    sc.id = "MFT-MAP";
+    sc.seed = 1003; // SC-03: fragmented table
+    sc.clusters = 4096;
+    sc.fileCount = 30;
+    sc.extentsPerFile = 2;
+    sc.sizeMinClusters = 4;
+    sc.sizeMaxClusters = 10;
+    sc.freeTargetPct = 45.0;
+    sc.mftFragments = 3;
+    sc.zonePct = 12.5;
+    sc.occupiedByUserFilesPct = 20.0;
+
+    auto emuRes = BuildEmulatorFromScenario(sc);
+    CHECK(emuRes.Ok());
+    auto& emu = *emuRes.Value();
+
+    PolicyGate policy;
+    StructuredLogger logger;
+    NullProgressSink sink;
+    OperationController ctrl(policy, logger);
+    CancelToken tok;
+    auto snapRes = ctrl.Analyze(emu, emu, sink, tok);
+    CHECK(snapRes.Ok());
+    const AnalysisSnapshot& snap = snapRes.Value();
+
+    const MapModel map = BuildMapModel(snap);
+    CHECK(map.categories.size() == static_cast<std::size_t>(snap.geometry.totalClusters));
+
+    // Every cluster has exactly one category, and the counts agree with the map.
+    std::uint64_t sum = 0;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(MapCategory::Count); ++i) {
+        sum += map.counts[i];
+    }
+    CHECK(sum == snap.geometry.totalClusters);
+
+    // $MFT and $MFTMirr are drawn as themselves, not as "used" (the categories the
+    // plan requires and the map did not have before P5-T01).
+    ClusterCount mftClusters = 0;
+    for (const auto& e : snap.mftInfo.mftExtents) mftClusters += e.clusterCount;
+    CHECK(map.Count(MapCategory::Mft) == mftClusters);
+    CHECK(map.Count(MapCategory::Mft) > 0);
+
+    const FileEntry* mirror = nullptr;
+    for (const auto& f : snap.files) {
+        if (f.id == kMftMirrFileId) mirror = &f;
+    }
+    CHECK(mirror != nullptr);
+    if (mirror != nullptr) {
+        ClusterCount mirrorClusters = 0;
+        for (const auto& e : mirror->extents) mirrorClusters += e.clusterCount;
+        CHECK(map.Count(MapCategory::MftMirror) == mirrorClusters);
+    }
+
+    // Free and used partition the volume, and the zone has its own colours.
+    CHECK(map.Count(MapCategory::Free) + map.Count(MapCategory::FreeInZone) ==
+          snap.geometry.totalClusters - snap.summary.usedClusters);
+    CHECK(map.Count(MapCategory::UsedInZone) > 0);
+    CHECK(map.Count(MapCategory::FreeInZone) > 0);
+}
+
+void TestMftTierSelection() {
+    CapabilityBits direct{};
+    direct.supportsDirectMftMove = true;
+    CapabilityBits noDirect{};
+    noDirect.supportsDirectMftMove = false;
+
+    // Tier 1 on a volume that permits it, with confirmation: Tier 1.
+    {
+        const auto d = SelectMftTier(MftTier::Tier1Direct, true, direct);
+        CHECK(d.effective == MftTier::Tier1Direct);
+        CHECK(!d.requiresConfirmation);
+    }
+    // Tier 1 without confirmation must not quietly proceed: report only, and say
+    // that confirmation is what was missing.
+    {
+        const auto d = SelectMftTier(MftTier::Tier1Direct, false, direct);
+        CHECK(d.effective == MftTier::Tier3ReportOnly);
+        CHECK(d.requiresConfirmation);
+        CHECK(std::string_view(d.reasonKey) == "IDS_MFT_TIER1_NEEDS_CONFIRMATION");
+    }
+    // Tier 1 on a volume that does not permit an online metadata move degrades to
+    // Tier 2 - the strategy that gets a similar result without touching $MFT.
+    {
+        const auto d = SelectMftTier(MftTier::Tier1Direct, true, noDirect);
+        CHECK(d.effective == MftTier::Tier2Indirect);
+        CHECK(std::string_view(d.reasonKey) == "IDS_MFT_TIER1_UNAVAILABLE");
+    }
+    // Tier 4 is not available in v1 and never silently becomes Tier 1.
+    {
+        const auto d = SelectMftTier(MftTier::Tier4BootTimeDeferred, true, direct);
+        CHECK(d.effective == MftTier::Tier3ReportOnly);
+        CHECK(std::string_view(d.reasonKey) == "IDS_MFT_TIER4_UNAVAILABLE");
+    }
+    // Tier 2 and Tier 3 are taken as requested.
+    CHECK(SelectMftTier(MftTier::Tier2Indirect, false, noDirect).effective == MftTier::Tier2Indirect);
+    CHECK(SelectMftTier(MftTier::Tier3ReportOnly, false, noDirect).effective == MftTier::Tier3ReportOnly);
+}
+
+void TestMftGrowthSimulation() {
+    // $MFT occupies [1000, 1100). A free run starts exactly at 1100, so growing by
+    // 300 clusters stays contiguous: one extent, which is what Tier 2 buys.
+    {
+        const std::vector<Extent> mft{{0, 1000, 100}};   // vcn 0, lcn 1000, 100 clusters
+        const std::vector<Extent> free{{0, 1100, 400}};  // starts exactly at the tail
+        CHECK(SimulateGrowthExtents(mft, free, 300) == 1);
+    }
+    // The same table, but the space right after it is occupied by user files: each
+    // growth step starts a new extent. Three separate runs give three extents.
+    {
+        const std::vector<Extent> mft{{0, 1000, 100}};
+        const std::vector<Extent> free{{0, 2000, 50}, {0, 4000, 50}, {0, 6000, 50}};
+        CHECK(SimulateGrowthExtents(mft, free, 150) == 4);
+    }
+    // Growth larger than any single run splits across runs and adds one extent each.
+    {
+        const std::vector<Extent> mft{{0, 1000, 100}};
+        const std::vector<Extent> free{{0, 2000, 50}, {0, 4000, 50}};
+        CHECK(SimulateGrowthExtents(mft, free, 100) == 3);
+    }
+    // No free space: nothing can be added, the count does not change.
+    {
+        const std::vector<Extent> mft{{0, 1000, 100}};
+        CHECK(SimulateGrowthExtents(mft, {}, 10) == 1);
+        CHECK(SimulateGrowthExtents(mft, {}, 0) == 1);
+    }
+}
+
+namespace {
+
+ScenarioSpec MftScenario(const std::string& id, bool directMove) {
+    ScenarioSpec sc{};
+    sc.id = id;
+    sc.seed = 9001;
+    sc.clusters = 8192;
+    sc.fileCount = 30;
+    sc.extentsPerFile = 2;
+    sc.sizeMinClusters = 6;
+    sc.sizeMaxClusters = 10;
+    sc.freeTargetPct = 45.0;
+    sc.mftFragments = 3;
+    sc.zonePct = 12.5;
+    sc.supportsDirectMftMove = directMove;
+    return sc;
+}
+
+const FileEntry* FindFile(const AnalysisSnapshot& snap, FileId id) {
+    for (const auto& f : snap.files) {
+        if (f.id == id) return &f;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+void TestMftTier1DirectEndToEnd() {
+    auto emuRes = BuildEmulatorFromScenario(MftScenario("MFT-T1", true));
+    CHECK(emuRes.Ok());
+    auto& emu = *emuRes.Value();
+
+    PolicyGate policy;
+    StructuredLogger logger;
+    NullProgressSink sink;
+    OperationController ctrl(policy, logger);
+    CancelToken tok;
+
+    auto snapRes = ctrl.Analyze(emu, emu, sink, tok);
+    CHECK(snapRes.Ok());
+    const AnalysisSnapshot before = snapRes.Value();
+    CHECK(before.mftInfo.fragmentCount >= 2);
+    const ClusterCount mftExtentsBefore = static_cast<ClusterCount>(before.mftInfo.mftExtents.size());
+
+    const FileEntry* mirrorBefore = FindFile(before, kMftMirrFileId);
+    CHECK(mirrorBefore != nullptr);
+
+    PlanOptions opts{};
+    opts.mode = DefragMode::MftOptimize;
+    opts.mftTier = MftTier::Tier1Direct;
+    opts.mftConfirmed = true;
+
+    const auto jPath = TempTestDir() / "mft_tier1.journal";
+    std::filesystem::remove(jPath);
+    BinaryJournal journal(jPath);
+
+    AnalysisSnapshot after{};
+    auto r = ctrl.RunOperation(emu, emu, opts, sink, journal, tok, true, nullptr, &after);
+    CHECK(r.Ok());
+    const auto& out = r.Value();
+
+    // Tier 1 ran to completion, one move per $MFT extent, and a checkpoint before
+    // every one of them (P5-T02 acceptance 3).
+    CHECK(out.mftTierOutcome == MftTierOutcome::Tier1Completed);
+    CHECK(out.mftExtentsMoved == mftExtentsBefore);
+    CHECK(out.mftCheckpoints == out.mftExtentsMoved);
+    CHECK(out.stepsSkipped == 0);
+
+    // $MFTMirr is never moved (P5-T02 acceptance 2).
+    CHECK(out.mftMirrMoves == 0);
+    const FileEntry* mirrorAfter = FindFile(after, kMftMirrFileId);
+    CHECK(mirrorAfter != nullptr);
+    if (mirrorBefore != nullptr && mirrorAfter != nullptr) {
+        CHECK(mirrorAfter->extents.size() == mirrorBefore->extents.size());
+        CHECK(mirrorAfter->allocatedClusters == mirrorBefore->allocatedClusters);
+        const std::size_t n = std::min(mirrorAfter->extents.size(), mirrorBefore->extents.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            CHECK(mirrorAfter->extents[i].startLcn == mirrorBefore->extents[i].startLcn);
+            CHECK(mirrorAfter->extents[i].clusterCount == mirrorBefore->extents[i].clusterCount);
+        }
+    }
+
+    // The table is consolidated: one extent, same size.
+    CHECK(after.mftInfo.fragmentCount == 1);
+    ClusterCount totalBefore = 0;
+    for (const auto& e : before.mftInfo.mftExtents) totalBefore += e.clusterCount;
+    ClusterCount totalAfter = 0;
+    for (const auto& e : after.mftInfo.mftExtents) totalAfter += e.clusterCount;
+    CHECK(totalBefore == totalAfter);
+}
+
+void TestMftTier1DowngradeOnFailure() {
+    auto emuRes = BuildEmulatorFromScenario(MftScenario("MFT-T1-FAULT", true));
+    CHECK(emuRes.Ok());
+    auto& emu = *emuRes.Value();
+
+    // The first $MFT extent cannot be moved. The run must not abort and must not
+    // keep trying other metadata extents: it downgrades to Tier 2 (P5-T02
+    // acceptance 4) and leaves the table exactly as it was.
+    // One fault is not enough: the executor retries a failed move three times and
+    // a single injected error is absorbed by the second attempt - which is the
+    // behaviour that keeps a transient failure from downgrading the strategy at
+    // all. A persistent failure needs one fault per attempt.
+    std::vector<ScheduledFault> faults;
+    for (std::uint64_t attempt = 0; attempt < 4; ++attempt) {
+        ScheduledFault f{};
+        f.type = FaultType::AccessDenied;
+        f.atOperation = attempt;
+        f.targetFileId = kMftFileId;
+        faults.push_back(f);
+    }
+    emu.SetScheduledFaults(faults);
+
+    PolicyGate policy;
+    StructuredLogger logger;
+    NullProgressSink sink;
+    OperationController ctrl(policy, logger);
+    CancelToken tok;
+
+    auto snapRes = ctrl.Analyze(emu, emu, sink, tok);
+    CHECK(snapRes.Ok());
+    const AnalysisSnapshot before = snapRes.Value();
+
+    PlanOptions opts{};
+    opts.mode = DefragMode::MftOptimize;
+    opts.mftTier = MftTier::Tier1Direct;
+    opts.mftConfirmed = true;
+
+    const auto jPath = TempTestDir() / "mft_tier1_fault.journal";
+    std::filesystem::remove(jPath);
+    BinaryJournal journal(jPath);
+
+    AnalysisSnapshot after{};
+    auto r = ctrl.RunOperation(emu, emu, opts, sink, journal, tok, true, nullptr, &after);
+    CHECK(r.Ok());
+    CHECK(r.Value().mftTierOutcome == MftTierOutcome::Tier1DowngradedToTier2);
+    CHECK(r.Value().mftExtentsMoved == 0);
+    CHECK(r.Value().stepsSkipped >= 1);
+
+    // No user data loss: the table and every user file are where they were.
+    CHECK(after.mftInfo.mftExtents.size() == before.mftInfo.mftExtents.size());
+    for (std::size_t i = 0; i < after.mftInfo.mftExtents.size() &&
+                            i < before.mftInfo.mftExtents.size(); ++i) {
+        CHECK(after.mftInfo.mftExtents[i].startLcn == before.mftInfo.mftExtents[i].startLcn);
+    }
+    for (const auto& fb : before.files) {
+        if (fb.flags.isMetadata || fb.flags.isDirectory) continue;
+        const FileEntry* fa = FindFile(after, fb.id);
+        CHECK(fa != nullptr);
+        if (fa != nullptr) CHECK(fa->allocatedClusters == fb.allocatedClusters);
+    }
+}
+
+void TestMftTier3ReportsWithoutMoving() {
+    auto emuRes = BuildEmulatorFromScenario(MftScenario("MFT-T3", true));
+    CHECK(emuRes.Ok());
+    auto& emu = *emuRes.Value();
+
+    PolicyGate policy;
+    StructuredLogger logger;
+    NullProgressSink sink;
+    OperationController ctrl(policy, logger);
+    CancelToken tok;
+
+    auto snapRes = ctrl.Analyze(emu, emu, sink, tok);
+    CHECK(snapRes.Ok());
+    const AnalysisSnapshot before = snapRes.Value();
+
+    // Report-only must contain all six MFT fields (P5-T04 acceptance 3): fragment
+    // count, zone boundaries, mirror LCN, record usage, zone free, zone occupied.
+    CHECK(before.mftInfo.fragmentCount >= 1);
+    CHECK(before.mftZone.zoneEndLcn > before.mftZone.zoneStartLcn);
+    CHECK(before.mftZone.totalZoneClusters > 0);
+    CHECK(before.mftInfo.totalRecords > 0);
+    CHECK(before.mftInfo.inUseRecords <= before.mftInfo.totalRecords);
+
+    PlanOptions opts{};
+    opts.mode = DefragMode::MftOptimize;
+    opts.mftTier = MftTier::Tier3ReportOnly;
+    opts.mftConfirmed = false;
+
+    const auto jPath = TempTestDir() / "mft_tier3.journal";
+    std::filesystem::remove(jPath);
+    BinaryJournal journal(jPath);
+
+    AnalysisSnapshot after{};
+    auto r = ctrl.RunOperation(emu, emu, opts, sink, journal, tok, true, nullptr, &after);
+    CHECK(r.Ok());
+    CHECK(r.Value().stepsCompleted == 0);
+    CHECK(r.Value().mftExtentsMoved == 0);
+    CHECK(r.Value().mftMirrMoves == 0);
+    CHECK(r.Value().mftTierOutcome == MftTierOutcome::ReportOnly);
+    // 0 FSCTL_MOVE_FILE calls targeting $MFT when Tier 3 is active.
+    CHECK(emu.MoveCallCount() == 0);
+}
+
+void TestMftZoneEvacuation() {
+    ScenarioSpec sc = MftScenario("MFT-ZONE", true);
+    sc.occupiedByUserFilesPct = 60.0;
+    sc.generator = "G-3";
+
+    auto emuRes = BuildEmulatorFromScenario(sc);
+    CHECK(emuRes.Ok());
+    auto& emu = *emuRes.Value();
+
+    PolicyGate policy;
+    StructuredLogger logger;
+    NullProgressSink sink;
+    OperationController ctrl(policy, logger);
+    CancelToken tok;
+
+    auto snapRes = ctrl.Analyze(emu, emu, sink, tok);
+    CHECK(snapRes.Ok());
+    const AnalysisSnapshot before = snapRes.Value();
+    CHECK(before.mftZone.occupiedByUserClusters > 0);
+
+    PlanOptions opts{};
+    opts.mode = DefragMode::MftZoneEvacuate;
+
+    const auto jPath = TempTestDir() / "mft_zone.journal";
+    std::filesystem::remove(jPath);
+    BinaryJournal journal(jPath);
+
+    AnalysisSnapshot after{};
+    auto r = ctrl.RunOperation(emu, emu, opts, sink, journal, tok, true, nullptr, &after);
+    CHECK(r.Ok());
+    const auto& out = r.Value();
+
+    // >= 80% of the user clusters that were inside the zone are gone (P5-T05
+    // acceptance 1), and not one metadata cluster was moved to get there.
+    CHECK(out.zoneUserClustersBefore > 0);
+    CHECK(out.zoneClustersFreed * 10 >= out.zoneUserClustersBefore * 8);
+    CHECK(out.mftExtentsMoved == 0);
+    CHECK(out.mftMirrMoves == 0);
+    CHECK(after.mftInfo.mftExtents.size() == before.mftInfo.mftExtents.size());
+    for (std::size_t i = 0; i < after.mftInfo.mftExtents.size() &&
+                            i < before.mftInfo.mftExtents.size(); ++i) {
+        CHECK(after.mftInfo.mftExtents[i].startLcn == before.mftInfo.mftExtents[i].startLcn);
+    }
 }
 
 void TestCliAndSchedulerSsdPolicy() {
@@ -1664,6 +2095,10 @@ void TestSingleTargetDefragEndToEnd() {
         auto r2 = ctrl.RunOperation(emu, emu, again, sink, journal, tok2, true);
         CHECK(r2.Ok());
         CHECK(r2.Value().stepsCompleted == 0);
+        // And a no-op run must not touch the previous operation's journal. It used
+        // to rotate it ("archived (different plan)"), which printed a note that
+        // suggested something had changed when nothing had.
+        CHECK(journal.RotationNote().empty());
     }
 }
 
@@ -1820,6 +2255,14 @@ int main() {
     RUN_TEST(TestAdjacentRunsAreOneExtent);
     RUN_TEST(TestMftSequentialScan);
     RUN_TEST(TestMftBootstrapFromRecordZero);
+    RUN_TEST(TestMftReportFieldsAndZoneAccounting);
+    RUN_TEST(TestMapCategoriesCoverEveryCluster);
+    RUN_TEST(TestMftTierSelection);
+    RUN_TEST(TestMftGrowthSimulation);
+    RUN_TEST(TestMftTier1DirectEndToEnd);
+    RUN_TEST(TestMftTier1DowngradeOnFailure);
+    RUN_TEST(TestMftTier3ReportsWithoutMoving);
+    RUN_TEST(TestMftZoneEvacuation);
     RUN_TEST(TestCliAndSchedulerSsdPolicy);
 
     std::cout << "\nSummary: " << (gTestsRun - gTestsFailed) << "/" << gTestsRun << " passed.\n";

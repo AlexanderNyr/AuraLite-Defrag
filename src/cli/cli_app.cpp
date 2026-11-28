@@ -6,6 +6,9 @@
 #include "core/json.hpp"
 #include "core/strings.hpp"
 #include "engine/journal.hpp"
+#include "engine/mft_strategy.hpp"
+#include "interfaces/mft_report.hpp"
+#include "reporting/map_categories.hpp"
 #include "engine/operation_controller.hpp"
 #include "engine/planner.hpp"
 #include "engine/policy_gate.hpp"
@@ -389,8 +392,21 @@ int CliApp::Run(const CliOptions& opts, std::ostream& out, std::ostream& err) {
         }
     }
     planOpts.targetFolderPrefix = opts.targetPath;
-    planOpts.mftTier = static_cast<MftTier>(opts.mftTier);
-    planOpts.mftConfirmed = opts.confirmMft;
+    // Tier selection is a decision, not a preference (P5-T02/P5-T04): a volume
+    // that does not allow an online metadata move gets Tier 2, and Tier 1 without
+    // --confirm-mft reports instead of moving $MFT. The effective tier is what the
+    // planner is given, so a downgrade cannot be smuggled back in as a request.
+    MftTierDecision tierDecision{};
+    tierDecision.effective = static_cast<MftTier>(opts.mftTier);
+    if (mode == DefragMode::MftOptimize) {
+        tierDecision = SelectMftTier(static_cast<MftTier>(opts.mftTier), opts.confirmMft,
+                                     fsPtr->Capabilities());
+        planOpts.mftTier = tierDecision.effective;
+        planOpts.mftConfirmed = (tierDecision.effective == MftTier::Tier1Direct);
+    } else {
+        planOpts.mftTier = static_cast<MftTier>(opts.mftTier);
+        planOpts.mftConfirmed = opts.confirmMft;
+    }
     // 0 means "no override"; the controller's own default (1,000,000) applies.
     if (opts.maxScanFiles > 0) planOpts.maxScanFiles = opts.maxScanFiles;
 
@@ -534,9 +550,15 @@ int CliApp::Run(const CliOptions& opts, std::ostream& out, std::ostream& err) {
             << " | Fragmented: " << ba.fragmentedFilesBefore << " -> " << ba.fragmentedFilesAfter
             << " | Volume Frag: " << FormatPercent(ba.volumeFragBeforePct)
             << " -> " << FormatPercent(ba.volumeFragAfterPct) << "\n"
-            << "MFT: " << reportSnap.mftInfo.fragmentCount << " fragment(s), Zone ["
+            << "MFT: " << reportSnap.mftInfo.fragmentCount << " fragment(s), mirror @ "
+            << reportSnap.mftInfo.mft2StartLcn << ", records "
+            << FormatInteger(reportSnap.mftInfo.inUseRecords) << "/"
+            << FormatInteger(reportSnap.mftInfo.totalRecords) << " used ("
+            << FormatInteger(reportSnap.mftInfo.freeRecords) << " free), Zone ["
             << reportSnap.mftZone.zoneStartLcn << ".." << reportSnap.mftZone.zoneEndLcn
-            << "), Zone Free: " << reportSnap.mftZone.freeZoneClusters << " clusters\n"
+            << ") free " << FormatInteger(reportSnap.mftZone.freeZoneClusters) << " / occupied "
+            << FormatInteger(reportSnap.mftZone.totalZoneClusters -
+                             reportSnap.mftZone.freeZoneClusters) << " clusters\n"
             << "Extents: " << census.Text() << "\n"
             // Extent census. "Fragmented: 0" is only trustworthy if the extents
             // were actually read, and a file with length but no extents is proof
@@ -544,6 +566,28 @@ int CliApp::Run(const CliOptions& opts, std::ostream& out, std::ostream& err) {
             << "Moves completed: " << opRes.Value().stepsCompleted
             << " | Verified: " << opRes.Value().stepsVerified
             << " | Skipped: " << opRes.Value().stepsSkipped << "\n";
+
+        // Tier outcome and zone evacuation, measured from the before/after
+        // snapshots. "0 moves" on its own cannot distinguish "already optimal"
+        // from "not permitted" from "downgraded after an error".
+        if (opts.verb == "mft" || mode == DefragMode::MftZoneEvacuate) {
+            const auto& oc = opRes.Value();
+            out << "MFT tier: " << MftTierName(tierDecision.effective) << " - "
+                << MftTierOutcomeName(oc.mftTierOutcome) << "\n";
+            if (tierDecision.effective == MftTier::Tier1Direct) {
+                out << "  $MFT extents moved: " << oc.mftExtentsMoved << " with "
+                    << oc.mftCheckpoints << " checkpoint(s) | $MFTMirr moves: "
+                    << oc.mftMirrMoves << " (must be 0)\n";
+            }
+            if (oc.zoneUserClustersBefore > 0) {
+                const double pct = 100.0 * static_cast<double>(oc.zoneClustersFreed) /
+                                   static_cast<double>(oc.zoneUserClustersBefore);
+                out << "Zone: " << FormatInteger(oc.zoneClustersFreed) << " of "
+                    << FormatInteger(oc.zoneUserClustersBefore)
+                    << " user-file clusters evacuated (" << FormatPercent(pct) << "), "
+                    << "0 metadata moves\n";
+            }
+        }
 
         // Which read path produced the numbers above. A layout that lags behind a
         // completed move is invisible in the aggregate census - it just looks like
@@ -666,9 +710,61 @@ int CliApp::Run(const CliOptions& opts, std::ostream& out, std::ostream& err) {
                 err << "  - " << skip.fileName << ": " << SkipReasonName(skip.reason) << "\n";
             }
         }
-        if (opts.verb == "mft" && opts.mftTier == 3) {
-            out << StringTable::Lookup("IDS_MFT_TIER3_REPORT_ONLY") << "\n"
-                << StringTable::Lookup("IDS_MFT_ZONE_GUIDANCE") << "\n";
+        // Full MFT report (P5-T01): six field groups, with the zone accounting
+        // stated as a check rather than left to be inferred from three numbers.
+        if (opts.verb == "mft") {
+            const MftReport rep = BuildMftReport(reportSnap);
+            out << "MFT report:\n"
+                << "  fragments: " << rep.fragmentCount << " | $MFT "
+                << FormatInteger(rep.mftClusters) << " clusters from LCN " << rep.mftStartLcn << "\n"
+                << "  mirror: LCN " << rep.mirrorStartLcn << " ("
+                << (rep.mirrorMovable ? "movable" : "not movable in this version") << ")\n"
+                << "  zone: [" << rep.zoneStartLcn << ".." << rep.zoneEndLcn << ") "
+                << FormatInteger(rep.zoneTotalClusters) << " clusters: free "
+                << FormatInteger(rep.zoneFreeClusters) << " (" << FormatPercent(rep.zoneFreePct)
+                << "), $MFT " << FormatInteger(rep.zoneMftClusters) << ", user "
+                << FormatInteger(rep.zoneUserClusters) << "\n"
+                << "  records: " << FormatInteger(rep.inUseRecords) << " in use of "
+                << FormatInteger(rep.totalRecords) << " (" << FormatInteger(rep.freeRecords)
+                << " free)\n"
+                << "  zone accounting: " << (rep.zoneAccountingExact ? "exact" : "MISMATCH")
+                << " (free + $MFT + user = "
+                << FormatInteger(rep.zoneFreeClusters + rep.zoneMftClusters + rep.zoneUserClusters)
+                << " vs zone " << FormatInteger(rep.zoneTotalClusters) << ")\n";
+
+            // Map categories (P5-T01, R-066): the same classification the rendered
+            // map uses, so the numbers and the colours cannot drift apart.
+            const MapModel map = BuildMapModel(reportSnap);
+            out << "  map: ";
+            bool firstCat = true;
+            for (std::size_t c = 0; c < static_cast<std::size_t>(MapCategory::Count); ++c) {
+                const auto cat = static_cast<MapCategory>(c);
+                if (map.Count(cat) == 0) continue;
+                if (!firstCat) out << ", ";
+                firstCat = false;
+                out << MapCategoryName(cat) << " " << FormatInteger(map.Count(cat));
+            }
+            out << "\n";
+        }
+
+        if (opts.verb == "mft") {
+            // Tier 3 is the effective tier when the operator asked for it, when the
+            // request needed confirmation that was not given, and when Tier 4 was
+            // requested - so the guidance is keyed off what actually ran.
+            if (tierDecision.effective == MftTier::Tier3ReportOnly) {
+                out << StringTable::Lookup("IDS_MFT_TIER3_REPORT_ONLY") << "\n"
+                    << StringTable::Lookup("IDS_MFT_ZONE_GUIDANCE") << "\n";
+            } else if (tierDecision.effective == MftTier::Tier2Indirect) {
+                out << StringTable::Lookup("IDS_MFT_TIER2_SELECTED") << "\n"
+                    << StringTable::Lookup("IDS_MFT_ZONE_GUIDANCE") << "\n";
+            }
+            if (tierDecision.requiresConfirmation) {
+                err << StringTable::Lookup("IDS_MFT_TIER1_NEEDS_CONFIRMATION") << "\n";
+            }
+            if (tierDecision.reasonKey[0] != '\0' &&
+                std::string_view(tierDecision.reasonKey) == "IDS_MFT_TIER1_UNAVAILABLE") {
+                err << StringTable::Lookup("IDS_MFT_TIER1_UNAVAILABLE") << "\n";
+            }
         }
     }
 

@@ -189,6 +189,19 @@ enum class MftTier : std::uint8_t {
     Tier4BootTimeDeferred = 4,
 };
 
+// How a tiered $MFT strategy run ended. Reported rather than inferred: "0 moves"
+// can mean "nothing to do", "not permitted on this OS" or "downgraded after the
+// first error", and an operator cannot tell those apart from a counter.
+enum class MftTierOutcome : std::uint8_t {
+    NotRequested = 0,
+    Tier1Completed,
+    Tier1DowngradedToTier2,
+    Tier1Unavailable,
+    Tier2Completed,
+    ReportOnly,
+    NotAvailable,
+};
+
 struct MftInfo {
     Lcn mftStartLcn{0};
     Lcn mft2StartLcn{0};

@@ -28,6 +28,21 @@ struct ExecutionOutcome {
     // nothing to do" rather than "this file needed 40 MB of contiguous free space
     // and the volume does not have it".
     std::vector<SkippedPlanItem> planSkips;
+
+    // MFT strategy accounting (P5-T02..T05). Tier 1 is only trustworthy if the
+    // run says how many extents of $MFT it moved, how many checkpoints it took
+    // before them, and that it never touched $MFTMirr.
+    MftTierOutcome mftTierOutcome{MftTierOutcome::NotRequested};
+    std::uint64_t mftExtentsMoved{0};
+    std::uint64_t mftCheckpoints{0};
+    // Structurally 0: the executor refuses a move whose target is $MFTMirr
+    // before calling the backend. The counter exists so a test can prove it.
+    std::uint64_t mftMirrMoves{0};
+    // Zone evacuation (P5-T05): user-file clusters inside the MFT Zone before and
+    // after the run. Metadata clusters are excluded - they are not evacuated.
+    ClusterCount zoneUserClustersBefore{0};
+    ClusterCount zoneUserClustersAfter{0};
+    ClusterCount zoneClustersFreed{0};
 };
 
 } // namespace auralite

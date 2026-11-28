@@ -95,6 +95,8 @@ private:
 #endif
 
     VolumeId volumeId_;
+    // In-use $MFT records, counted by the last table scan (P5-T01 record usage).
+    std::uint64_t mftInUseRecords_{0};
     mutable RealMediaDetector mediaDetector_;
     mutable std::mutex moveMutex_; // Single serialised move queue per volume (§3.5)
     std::unordered_map<FileId, std::string> pathCache_;

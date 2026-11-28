@@ -104,6 +104,82 @@ Plan: 3 file(s) selected for work but dropped before moving:
 `InsufficientContiguousSpace` is the common one on a crowded volume: the file
 needs its whole size in *one* free run, and no run that large exists.
 
+### Defragmenting one file, and reading the answer
+
+```
+auralite-cli file --volume D: --target "D:\big.db0" --dry-run
+auralite-cli file --volume D: --target "D:\big.db0"
+```
+
+A single-file operation prints two lines the volume-wide verbs do not:
+
+```
+Scan: MftScan via $MFT handle (cache-coherent)
+Target: files.7z.txt: 3 extent(s) before -> 1 extent(s) now (live read)
+  vcn 0 + 462 @ lcn 16950489
+```
+
+`Scan` names the read path behind the report. `Target` is the file's own layout,
+read straight from the filesystem after the moves - no snapshot, no census - so
+it answers "did this file actually get defragmented?" even when the volume-wide
+figures are dominated by other files. Running the same command again is safe: an
+already-contiguous file plans no moves, the command exits 0 and prints
+`Moves completed: 0`.
+
+
+### The `mft` verb: tiers, confirmation, and what the report means
+
+```
+auralite-cli mft --volume D: --mft-tier 1 --confirm-mft
+auralite-cli mft --volume D: --mft-tier 2
+auralite-cli mft --volume D: --mft-tier 3
+```
+
+| Flag | Meaning |
+|---|---|
+| `--mft-tier 1` | move `$MFT` itself; requires `--confirm-mft` |
+| `--mft-tier 2` | clear the space next to `$MFT`; no metadata is written |
+| `--mft-tier 3` | report only (the default) |
+| `--confirm-mft` | the confirmation Tier 1 needs; without it the run reports instead |
+
+Tier 1 without `--confirm-mft` is not a mistake in the argument parser: it is a
+refusal, and the run says so:
+
+```
+MFT tier: 3 (report only) - report only
+Tier 1 moves $MFT itself. Re-run with --confirm-mft to allow it; reporting only for now.
+```
+
+Every `mft` run also prints the full report, with the zone accounting stated as a
+check:
+
+```
+MFT report:
+  fragments: 3 | $MFT 256 clusters from LCN 16
+  mirror: LCN 4096 (not movable in this version)
+  zone: [16..1040) 1,024 clusters: free 768 (75.00%), $MFT 256, user 0
+  records: 1,024 in use of 4,096 (3,072 free)
+  zone accounting: exact (free + $MFT + user = 1,024 vs zone 1,024)
+  map: free 6,936, free in $MFT zone 768, used (fragmented file) 228, $MFT 256, $MFTMirr 4
+```
+
+`zone accounting` prints `MISMATCH` if the three parts do not add up to the zone,
+and the `map` line uses the same categories as the rendered cluster map.
+
+A completed Tier 1 reports its own accounting:
+
+```
+MFT tier: 1 (direct) - tier 1 completed
+  $MFT extents moved: 3 with 3 checkpoint(s) | $MFTMirr moves: 0 (must be 0)
+```
+
+If an extent cannot be moved, the tier downgrades rather than aborting, and the
+line reads `tier 1 downgraded to tier 2` — nothing else is written afterwards.
+Zone evacuation is measured, not claimed:
+
+```
+Zone: 512 of 640 user-file clusters evacuated (80.00%), 0 metadata moves
+```
 
 ### Choosing how the volume is scanned
 

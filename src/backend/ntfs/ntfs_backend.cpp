@@ -840,6 +840,11 @@ Result<std::vector<FileEntry>> RealNtfsBackend::EnumerateViaMft(std::uint64_t ma
     mediaDetector_.NoteProbe(hMft.Valid()
                                  ? "MftScan via $MFT handle (cache-coherent)"
                                  : "MftScan via raw volume reads (may lag behind the cache)");
+    // Record usage (P5-T01, V-04). The scan already walks every record segment and
+    // knows which ones are in use, so the report gets the number from the table
+    // itself instead of inferring it from the file list - which only ever contains
+    // the records that survived path composition.
+    mftInUseRecords_ = scan.stats.recordsUsed;
     mediaDetector_.NoteProbe("MftScan records=" + std::to_string(scan.stats.recordsSeen) +
                              " used=" + std::to_string(scan.stats.recordsUsed) +
                              " extension=" + std::to_string(scan.stats.extensionRecords) +
@@ -1076,6 +1081,8 @@ Result<MftInfo> RealNtfsBackend::Mft() {
     info.mft2StartLcn = g.mft2StartLcn;
     info.mftValidDataLength = g.mftValidDataLength;
     info.totalRecords = g.bytesPerFileRecordSegment > 0 ? (g.mftValidDataLength / g.bytesPerFileRecordSegment) : 0;
+    info.inUseRecords = mftInUseRecords_;
+    info.freeRecords = info.totalRecords > info.inUseRecords ? (info.totalRecords - info.inUseRecords) : 0;
     info.mftMirrMovable = false;
 
     auto extRes = Extents(kMftFileId);

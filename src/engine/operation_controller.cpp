@@ -273,6 +273,44 @@ Result<ExecutionOutcome> OperationController::RunOperation(IVolumeProvider& volu
         *outAfterSnapshot = beforeSnap;
     }
 
+    // MFT accounting (P5-T02..T05). Both figures below are measured from the
+    // before/after snapshots rather than reported by the mover, so they describe
+    // the volume, not the intention.
+    {
+        ExecutionOutcome& out = execRes.Value();
+        const Lcn zoneStart = beforeSnap.mftZone.zoneStartLcn;
+        const Lcn zoneEnd = beforeSnap.mftZone.zoneEndLcn;
+        if (zoneEnd > zoneStart && outAfterSnapshot != nullptr) {
+            const auto userClustersInZone = [zoneStart, zoneEnd](const AnalysisSnapshot& snap) {
+                ClusterCount total = 0;
+                for (const auto& f : snap.files) {
+                    if (f.flags.isDirectory || f.flags.isMetadata) continue;
+                    for (const auto& e : f.extents) {
+                        const Lcn from = std::max<Lcn>(e.startLcn, zoneStart);
+                        const Lcn to = std::min<Lcn>(e.startLcn + e.clusterCount, zoneEnd);
+                        if (to > from) total += static_cast<ClusterCount>(to - from);
+                    }
+                }
+                return total;
+            };
+            out.zoneUserClustersBefore = userClustersInZone(beforeSnap);
+            out.zoneUserClustersAfter = userClustersInZone(*outAfterSnapshot);
+            out.zoneClustersFreed = out.zoneUserClustersBefore > out.zoneUserClustersAfter
+                                        ? out.zoneUserClustersBefore - out.zoneUserClustersAfter
+                                        : 0;
+        }
+
+        if (options.mode == DefragMode::MftOptimize &&
+            out.mftTierOutcome != MftTierOutcome::Tier1DowngradedToTier2) {
+            switch (options.mftTier) {
+                case MftTier::Tier1Direct: out.mftTierOutcome = MftTierOutcome::Tier1Completed; break;
+                case MftTier::Tier2Indirect: out.mftTierOutcome = MftTierOutcome::Tier2Completed; break;
+                case MftTier::Tier3ReportOnly: out.mftTierOutcome = MftTierOutcome::ReportOnly; break;
+                case MftTier::Tier4BootTimeDeferred: out.mftTierOutcome = MftTierOutcome::NotAvailable; break;
+            }
+        }
+    }
+
     state_.store(volume.IsSimulation() ? OperationState::Demo : OperationState::Idle, std::memory_order_release);
     return execRes;
 }

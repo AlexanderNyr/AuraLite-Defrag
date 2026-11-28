@@ -17,6 +17,7 @@
 #include "engine/operation_controller.hpp"
 #include "engine/policy_gate.hpp"
 #include "interfaces/i_progress_sink.hpp"
+#include "reporting/map_categories.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -48,32 +49,21 @@ struct Args {
     std::string title;
 };
 
-const char* CellFor(const AnalysisSnapshot& snap, Lcn lcn) {
-    const BitmapSnapshot& bm = snap.bitmap;
-    if (!bm.IsAllocated(lcn)) {
-        // Free space inside the MFT zone is drawn differently: that reservation
-        // is the thing tier 2 exists to protect.
-        if (lcn >= snap.mftZone.zoneStartLcn && lcn < snap.mftZone.zoneEndLcn) return "#e8e4d2";
-        return "#f4f4f2";
+// Colours come from the shared map model, not from a second set of rules written
+// down here: the picture, the CLI summary and the GUI must agree about what
+// "$MFT" and "$MFT zone" mean (P5-T01, R-066).
+const char* ColourFor(MapCategory c) {
+    switch (c) {
+        case MapCategory::Free: return "#f4f4f2";
+        case MapCategory::FreeInZone: return "#e8e4d2";
+        case MapCategory::Used: return "#5f7f97";
+        case MapCategory::UsedFragmented: return "#c2683f";
+        case MapCategory::UsedInZone: return "#b9a44f";
+        case MapCategory::Mft: return "#7a4fa3";
+        case MapCategory::MftMirror: return "#4f7a3a";
+        case MapCategory::Count: break;
     }
-    if (lcn >= snap.mftZone.zoneStartLcn && lcn < snap.mftZone.zoneEndLcn) return "#b9a44f";
-    return "#5f7f97";
-}
-
-// Fragmented clusters get a warmer colour, so the "before" image shows the
-// problem and the "after" image shows it gone.
-std::vector<std::uint8_t> FragmentedMask(const AnalysisSnapshot& snap) {
-    std::vector<std::uint8_t> mask(static_cast<std::size_t>(snap.geometry.totalClusters), 0);
-    for (const auto& f : snap.files) {
-        if (f.extents.size() < 2) continue;
-        for (const auto& e : f.extents) {
-            for (ClusterCount k = 0; k < e.clusterCount; ++k) {
-                const std::uint64_t idx = static_cast<std::uint64_t>(e.startLcn + k);
-                if (idx < mask.size()) mask[static_cast<std::size_t>(idx)] = 1;
-            }
-        }
-    }
-    return mask;
+    return "#f4f4f2";
 }
 
 int Render(const Args& args) {
@@ -125,7 +115,7 @@ int Render(const Args& args) {
     }
 
     const auto total = static_cast<std::uint64_t>(snap.geometry.totalClusters);
-    const auto mask = FragmentedMask(snap);
+    const MapModel map = BuildMapModel(snap);
 
     // Grid: as square as the volume allows, capped so the SVG stays reasonable.
     int cols = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(total))));
@@ -165,7 +155,11 @@ int Render(const Args& args) {
     out << "<g shape-rendering=\"crispEdges\">\n";
     for (int r = 0; r < rows; ++r) {
         int runStart = 0;
-        std::string runColor = CellFor(snap, static_cast<Lcn>(r * cols));
+        const auto colourAt = [&map, total](std::uint64_t idx) -> const char* {
+            if (idx >= total || idx >= map.categories.size()) return "#ffffff";
+            return ColourFor(map.categories[static_cast<std::size_t>(idx)]);
+        };
+        std::string runColor = colourAt(static_cast<std::uint64_t>(r) * static_cast<std::uint64_t>(cols));
         auto flush = [&](int endCol) {
             const int w = (endCol - runStart) * cell;
             if (w <= 0) return;
@@ -176,8 +170,7 @@ int Render(const Args& args) {
             const std::uint64_t idx = static_cast<std::uint64_t>(r) * static_cast<std::uint64_t>(cols) +
                                       static_cast<std::uint64_t>(c);
             if (idx >= total) break;
-            std::string col = CellFor(snap, static_cast<Lcn>(idx));
-            if (mask.size() > idx && mask[idx] != 0) col = "#c2683f";
+            std::string col = colourAt(idx);
             if (col != runColor) {
                 flush(c);
                 runStart = c;
@@ -192,11 +185,13 @@ int Render(const Args& args) {
     const int ly = gy + rows * cell + 20;
     struct LegendItem { const char* colour; const char* label; };
     const LegendItem items[] = {
-        {"#5f7f97", "used, contiguous"},
-        {"#c2683f", "fragmented"},
-        {"#b9a44f", "$MFT zone"},
-        {"#e8e4d2", "free in $MFT zone"},
-        {"#f4f4f2", "free"},
+        {ColourFor(MapCategory::Used), "used, contiguous"},
+        {ColourFor(MapCategory::UsedFragmented), "fragmented"},
+        {ColourFor(MapCategory::Mft), "$MFT"},
+        {ColourFor(MapCategory::MftMirror), "$MFTMirr"},
+        {ColourFor(MapCategory::UsedInZone), "user file in $MFT zone"},
+        {ColourFor(MapCategory::FreeInZone), "free in $MFT zone"},
+        {ColourFor(MapCategory::Free), "free"},
     };
     int lx = pad;
     for (const auto& it : items) {
