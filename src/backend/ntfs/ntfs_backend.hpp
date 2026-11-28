@@ -97,6 +97,11 @@ private:
     VolumeId volumeId_;
     // In-use $MFT records, counted by the last table scan (P5-T01 record usage).
     std::uint64_t mftInUseRecords_{0};
+    // The $MFT run list as record 0 describes it. Opening $MFT by id and asking
+    // for its retrieval pointers fails on a real volume (the same access-mask
+    // family of traps as everything else), while the table has just told us where
+    // it lives during the scan. Keeping that answer is both cheaper and true.
+    std::vector<Extent> mftSelfRuns_;
     mutable RealMediaDetector mediaDetector_;
     mutable std::mutex moveMutex_; // Single serialised move queue per volume (§3.5)
     std::unordered_map<FileId, std::string> pathCache_;

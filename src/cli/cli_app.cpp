@@ -579,13 +579,23 @@ int CliApp::Run(const CliOptions& opts, std::ostream& out, std::ostream& err) {
                     << oc.mftCheckpoints << " checkpoint(s) | $MFTMirr moves: "
                     << oc.mftMirrMoves << " (must be 0)\n";
             }
+            // An evacuation figure only means something when an evacuation was
+            // attempted: printing "0 of 12 (0.00%)" in report-only mode reads as a
+            // failure rather than as "nothing was asked for".
+            const bool evacuationIntended = (mode == DefragMode::MftZoneEvacuate ||
+                                             tierDecision.effective == MftTier::Tier2Indirect);
             if (oc.zoneUserClustersBefore > 0) {
-                const double pct = 100.0 * static_cast<double>(oc.zoneClustersFreed) /
-                                   static_cast<double>(oc.zoneUserClustersBefore);
-                out << "Zone: " << FormatInteger(oc.zoneClustersFreed) << " of "
-                    << FormatInteger(oc.zoneUserClustersBefore)
-                    << " user-file clusters evacuated (" << FormatPercent(pct) << "), "
-                    << "0 metadata moves\n";
+                if (evacuationIntended) {
+                    const double pct = 100.0 * static_cast<double>(oc.zoneClustersFreed) /
+                                       static_cast<double>(oc.zoneUserClustersBefore);
+                    out << "Zone: " << FormatInteger(oc.zoneClustersFreed) << " of "
+                        << FormatInteger(oc.zoneUserClustersBefore)
+                        << " user-file clusters evacuated (" << FormatPercent(pct) << "), "
+                        << "0 metadata moves\n";
+                } else {
+                    out << "Zone: " << FormatInteger(oc.zoneUserClustersBefore)
+                        << " user-file clusters occupied, no changes (report only)\n";
+                }
             }
         }
 
@@ -715,8 +725,11 @@ int CliApp::Run(const CliOptions& opts, std::ostream& out, std::ostream& err) {
         if (opts.verb == "mft") {
             const MftReport rep = BuildMftReport(reportSnap);
             out << "MFT report:\n"
-                << "  fragments: " << rep.fragmentCount << " | $MFT "
-                << FormatInteger(rep.mftClusters) << " clusters from LCN " << rep.mftStartLcn << "\n"
+                << "  fragments: "
+                << (rep.layoutReadable ? std::to_string(rep.fragmentCount)
+                                       : std::string("unreadable"))
+                << " | $MFT " << FormatInteger(rep.mftClusters) << " clusters from LCN "
+                << rep.mftStartLcn << "\n"
                 << "  mirror: LCN " << rep.mirrorStartLcn << " ("
                 << (rep.mirrorMovable ? "movable" : "not movable in this version") << ")\n"
                 << "  zone: [" << rep.zoneStartLcn << ".." << rep.zoneEndLcn << ") "

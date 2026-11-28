@@ -27,6 +27,28 @@ the real backend reports in-use records from the scan and free = total - in-use.
 Counting the files that survived path composition instead would report the number
 of *reachable* files and call it record usage (V-04).
 
+### When the table's own layout cannot be read
+
+Opening `$MFT` by id and asking the volume for its retrieval pointers is refused
+on a real volume - the same access-mask trap that hid the extent census for so
+long. The scan has already read the table's record 0, and record 0 describes the
+table's own run list, so the report uses that:
+
+```
+MftExtentsFromRecord0 runs=1
+```
+
+The distinction matters because "0 fragments" is a legitimate answer for a healthy
+table. When neither path produces a layout, the report prints `fragments:
+unreadable` instead of a number nobody measured, and `MftReport::layoutReadable`
+carries the same fact for anything that draws it.
+
+The zone's three parts are computed the same way: free clusters come from the
+bitmap, `$MFT` clusters from the table's run list, and user clusters as the
+remainder. Leaving the last two at zero - as the first version did - made the
+report's own accounting check say `MISMATCH` on a volume where nothing was wrong
+(51,220 free of 51,232, with 12 clusters of user files inside).
+
 ## Map categories (P5-T01, R-066)
 
 `BuildMapModel` (src/reporting/map_categories.hpp) classifies every cluster once,
@@ -118,6 +140,19 @@ Plan: 2 file(s) selected for work but dropped before moving:
 ```
 
 That is the evidence for "0 metadata moves", printed rather than claimed.
+
+### Measured on the emulator, Tier 2 on a zone-filled volume
+
+```
+MFT tier: 2 (indirect) - tier 2 completed
+Zone: 614 of 614 user-file clusters evacuated (100.00%), 0 metadata moves
+Plan: 2 file(s) selected for work but dropped before moving:
+  - $MFT: MetadataFile
+  - $MFTMirr: MetadataFile
+```
+
+Against the ≥ 80% criterion, with the two metadata skips printed as the evidence
+that nothing else was touched.
 
 ## Zone evacuation (P5-T05)
 

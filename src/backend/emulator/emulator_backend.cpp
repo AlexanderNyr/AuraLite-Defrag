@@ -102,6 +102,7 @@ void EmulatorBackend::AddFile(FileEntry entry) {
     if (entry.id == kMftFileId) {
         mftInfo_.mftExtents = entry.extents;
         mftInfo_.fragmentCount = entry.fragmentCount;
+        mftInfo_.extentsReadable = !entry.extents.empty();
         if (!entry.extents.empty()) {
             mftInfo_.mftStartLcn = entry.extents.front().startLcn;
             config_.geometry.mftStartLcn = mftInfo_.mftStartLcn;
@@ -327,6 +328,7 @@ bool EmulatorBackend::RelocateFileExtents(FileEntry& file, Vcn startVcn, Lcn tar
     if (file.id == kMftFileId) {
         mftInfo_.mftExtents = file.extents;
         mftInfo_.fragmentCount = file.fragmentCount;
+        mftInfo_.extentsReadable = !file.extents.empty();
         if (!file.extents.empty()) {
             mftInfo_.mftStartLcn = file.extents.front().startLcn;
             config_.geometry.mftStartLcn = mftInfo_.mftStartLcn;

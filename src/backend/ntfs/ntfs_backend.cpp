@@ -745,6 +745,7 @@ Result<std::vector<FileEntry>> RealNtfsBackend::EnumerateViaMft(std::uint64_t ma
             mediaDetector_.NoteProbe("MftRecord0Unreadable: " + firstRecord.Error().diagnosticDetail);
         }
     }
+    mftSelfRuns_ = runs;
     if (runs.empty()) {
         return Result<std::vector<FileEntry>>::Failure(MakeError(
             ErrorCode::E_ENUM_IO, volumeId_, 0, 0,
@@ -1086,9 +1087,21 @@ Result<MftInfo> RealNtfsBackend::Mft() {
     info.mftMirrMovable = false;
 
     auto extRes = Extents(kMftFileId);
-    if (extRes) {
+    if (extRes && !extRes.Value().empty()) {
         info.mftExtents = std::move(extRes.Value());
         info.fragmentCount = static_cast<std::uint32_t>(info.mftExtents.size());
+        info.extentsReadable = true;
+    } else if (!mftSelfRuns_.empty()) {
+        // Fall back to the run list the table described in its own record 0. The
+        // open-by-id path is refused on a real volume for $MFT, and reporting
+        // "0 fragments" from that refusal is a false claim about a table we had
+        // just finished reading byte for byte.
+        info.mftExtents = mftSelfRuns_;
+        info.fragmentCount = static_cast<std::uint32_t>(info.mftExtents.size());
+        info.mftStartLcn = info.mftExtents.front().startLcn;
+        info.extentsReadable = true;
+        mediaDetector_.NoteProbe("MftExtentsFromRecord0 runs=" +
+                                 std::to_string(info.mftExtents.size()));
     } else {
         // A report of "MFT: 0 fragments" is a claim. When the layout could not be
         // read that claim is false, and Windows' own analysis usually reports a
@@ -1117,6 +1130,22 @@ Result<MftZoneInfo> RealNtfsBackend::Zone() {
                 if (!bmp.Value().IsAllocated(z.zoneStartLcn + i)) ++freeCount;
             }
             z.freeZoneClusters = freeCount;
+            // The other two parts of the zone. Leaving them at zero made the
+            // report's own check fail on a healthy volume: free 51,220 of 51,232
+            // with 12 clusters of user files inside, reported as MISMATCH.
+            ClusterCount mftInZone = 0;
+            auto mftRes = Mft();
+            if (mftRes) {
+                for (const auto& e : mftRes.Value().mftExtents) {
+                    const Lcn from = std::max<Lcn>(e.startLcn, z.zoneStartLcn);
+                    const Lcn to = std::min<Lcn>(e.startLcn + e.clusterCount, z.zoneEndLcn);
+                    if (to > from) mftInZone += static_cast<ClusterCount>(to - from);
+                }
+            }
+            z.occupiedByMftClusters = mftInZone;
+            const ClusterCount usedInZone =
+                z.totalZoneClusters > z.freeZoneClusters ? (z.totalZoneClusters - z.freeZoneClusters) : 0;
+            z.occupiedByUserClusters = usedInZone > mftInZone ? (usedInZone - mftInZone) : 0;
         }
     }
     return Result<MftZoneInfo>::Success(z);

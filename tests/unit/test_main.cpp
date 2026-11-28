@@ -624,6 +624,56 @@ void TestCsvInjectionSafetyAndStatistics() {
 
 // --- P5-T01: MFT report and map categories ---------------------------------
 
+
+void TestMftReportUnreadableLayoutAndZoneParts() {
+    // A volume where the table's extent list could not be read. The report must
+    // not present "0 fragments" as if it had looked and found none.
+    {
+        AnalysisSnapshot snap{};
+        snap.geometry.totalClusters = 4000;
+        snap.mftInfo.fragmentCount = 0;
+        snap.mftInfo.extentsReadable = false;
+        snap.mftZone.zoneStartLcn = 100;
+        snap.mftZone.zoneEndLcn = 612;
+        snap.mftZone.totalZoneClusters = 512;
+        snap.mftZone.freeZoneClusters = 500;
+        snap.mftInfo.totalRecords = 1024;
+        snap.mftInfo.inUseRecords = 300;
+
+        const MftReport rep = BuildMftReport(snap);
+        CHECK(!rep.layoutReadable);
+        CHECK(rep.complete()); // zone bounds and record usage are still known
+        CHECK(rep.fragmentCount == 0);
+        // 512 = 500 free + 0 $MFT + 12 user: the user part is what a volume-wide
+        // bitmap scan can still measure when the table's own layout cannot.
+        CHECK(!rep.zoneAccountingExact);
+    }
+
+    // The live-volume case: 12 user-file clusters inside the zone, $MFT outside it.
+    {
+        AnalysisSnapshot snap{};
+        snap.geometry.totalClusters = 4000;
+        snap.mftInfo.extentsReadable = true;
+        snap.mftInfo.mftExtents = {{0, 4000 - 64, 64}};
+        snap.mftInfo.fragmentCount = 1;
+        snap.mftZone.zoneStartLcn = 100;
+        snap.mftZone.zoneEndLcn = 612;
+        snap.mftZone.totalZoneClusters = 512;
+        snap.mftZone.freeZoneClusters = 500;
+        snap.mftZone.occupiedByMftClusters = 0;
+        snap.mftZone.occupiedByUserClusters = 12;
+        snap.mftInfo.totalRecords = 4096;
+        snap.mftInfo.inUseRecords = 1600;
+
+        const MftReport rep = BuildMftReport(snap);
+        CHECK(rep.layoutReadable);
+        CHECK(rep.zoneAccountingExact);
+        CHECK(rep.zoneUserClusters == 12);
+        CHECK(rep.zoneFreeClusters + rep.zoneMftClusters + rep.zoneUserClusters == 512);
+        CHECK(rep.freeRecords == 4096 - 1600);
+    }
+}
+
 void TestMftReportFieldsAndZoneAccounting() {
     ScenarioSpec sc{};
     sc.id = "MFT-REPORT";
@@ -2255,6 +2305,7 @@ int main() {
     RUN_TEST(TestAdjacentRunsAreOneExtent);
     RUN_TEST(TestMftSequentialScan);
     RUN_TEST(TestMftBootstrapFromRecordZero);
+    RUN_TEST(TestMftReportUnreadableLayoutAndZoneParts);
     RUN_TEST(TestMftReportFieldsAndZoneAccounting);
     RUN_TEST(TestMapCategoriesCoverEveryCluster);
     RUN_TEST(TestMftTierSelection);

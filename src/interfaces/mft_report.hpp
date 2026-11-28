@@ -47,6 +47,10 @@ struct MftReport {
 
     double zoneFreePct{0.0};
 
+    // The table's own extent list was read. A report that shows "0 fragments"
+    // without this being true is reporting a failed read as a healthy table.
+    bool layoutReadable{false};
+
     // zoneFree + zoneMft + zoneUser == zoneTotal. If this is false, one of the
     // three measurements overlaps another and every tier decision built on it is
     // suspect, so the report says so explicitly instead of rounding it away.
@@ -62,6 +66,7 @@ struct MftReport {
 inline MftReport BuildMftReport(const AnalysisSnapshot& snap) {
     MftReport r{};
     r.fragmentCount = snap.mftInfo.fragmentCount;
+    r.layoutReadable = snap.mftInfo.extentsReadable || !snap.mftInfo.mftExtents.empty();
     r.mftStartLcn = snap.mftInfo.mftStartLcn;
     r.mirrorStartLcn = snap.mftInfo.mft2StartLcn;
     r.mirrorMovable = false;

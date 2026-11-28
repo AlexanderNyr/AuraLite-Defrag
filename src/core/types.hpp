@@ -208,6 +208,10 @@ struct MftInfo {
     std::uint64_t mftValidDataLength{0};
     std::uint32_t fragmentCount{0};
     std::vector<Extent> mftExtents;
+    // False when the extent list of $MFT could not be read at all. "0 fragments"
+    // is a legitimate answer for a healthy table, so the two states must not look
+    // the same in a report.
+    bool extentsReadable{false};
     std::uint64_t totalRecords{0};
     std::uint64_t inUseRecords{0};
     std::uint64_t freeRecords{0};
