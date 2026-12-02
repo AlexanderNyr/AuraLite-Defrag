@@ -21,6 +21,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <commctrl.h>
+// The project compiles with WIN32_LEAN_AND_MEAN (cmake/CompilerOptions.cmake), so windows.h
+// does not pull in shellapi.h and NOTIFYICONDATAW is undefined without this line. mingw pulls
+// it in transitively, which is exactly why `make wincheck` did not catch it - MSVC did.
+#include <shellapi.h>
 #endif
 
 #include <chrono>

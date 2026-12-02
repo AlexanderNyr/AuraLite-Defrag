@@ -2754,7 +2754,9 @@ void TestUiStateMachineAndActionEnablement() {
 void TestTypeColorClasses() {
     const auto& classes = TypeColorClasses();
     CHECK(classes.size() == kTypeClassCount);
-    CHECK(kTypeClassCount >= 10);
+    // A compile-time constant compared with a literal is a constant conditional expression
+    // (MSVC C4127, an error under /W4 /WX), so this one is checked by the compiler instead.
+    static_assert(kTypeClassCount >= 10, "P6-T05 needs at least ten type classes");
 
     // The mapping is total and positional: index == category, so nothing can fall
     // through to "Other" by accident.
@@ -4350,7 +4352,9 @@ void TestLabelsAndContrastFitAllReferenceDpis() {
     // The one number that turned out to be wrong: the history dialog was 1,040 DIPs wide with
     // 1,080 DIPs of columns, so its last column was clipped at every scale.
     constexpr int kHistoryColumnsDip = 140 + 60 + 140 + 200 + 70 + 60 + 320 + 90;
-    CHECK(kHistoryDialogMinWidthDip >= kHistoryColumnsDip);
+    // Compile-time, not CHECK: two constants compared inside CHECK is a constant conditional
+    // expression, which MSVC reports as C4127 (an error under /W4 /WX).
+    static_assert(kHistoryDialogMinWidthDip >= kHistoryColumnsDip);
     std::cout << "  dpi audit: 96/144/192 dpi, 0 clipped labels; history dialog widened to "
               << kHistoryDialogMinWidthDip << " dip for " << kHistoryColumnsDip << " dip of columns\n";
 }
@@ -4501,7 +4505,9 @@ void TestScenarioPickerCatalogue() {
     // A term from the forbidden register, spelled in character codes so that this test file
     // does not trip the scan it is testing.
     std::string planted;
-    for (char c : {100, 101, 102, 114, 97, 103, 103, 108, 101, 114}) planted.push_back(c);
+    for (int code : {100, 101, 102, 114, 97, 103, 103, 108, 101, 114}) {
+        planted.push_back(static_cast<char>(code)); // explicit: an int-to-char narrowing is C4244
+    }
     CHECK(ContainsForbiddenTerm(planted));
     CHECK(ContainsForbiddenTerm("De" + planted.substr(2)));   // case-insensitive
     CHECK(!ContainsForbiddenTerm("Heavily fragmented disk")); // and not a false alarm

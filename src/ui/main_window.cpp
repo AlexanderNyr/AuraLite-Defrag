@@ -2644,7 +2644,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             PAINTSTRUCT ps{};
             ::BeginPaint(hwnd_, &ps);
-            HDC dc = ::GetDC(hwnd_);
+            // ps.hdc, not GetDC(): BeginPaint has already validated the update region, and a
+            // nested DC during a paint is a classic source of "why is my drawing missing".
+            HDC dc = ps.hdc;
 
             // With WM_ERASEBKGND suppressed, the shell paints its own background. Everything
             // the window draws later lands on a defined colour instead of on whatever was
@@ -2703,7 +2705,6 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                              lastLayout_.content.right - 1, lastLayout_.content.bottom - 1};
                 ::DrawFocusRect(dc, &ring);
             }
-            ::ReleaseDC(hwnd_, dc);
             ::EndPaint(hwnd_, &ps);
             return 0;
         }

@@ -484,10 +484,13 @@ inline DpiLabelReport AuditLabelsAt(int dpiPercent) {
 
     // History dialog: the eight column widths are fixed DIPs (P6-T08); the dialog minimum has
     // to hold their sum, or the last column is scrolled out of view at every scale.
+    //
+    // This is a compile-time fact, so it is a static_assert rather than a runtime branch: the
+    // branch compared two constants, which is a warning MSVC correctly promotes to an error
+    // (C4127), and failing the build is a stronger guarantee than failing a report anyway.
     constexpr int kHistoryColumnsDip = 140 + 60 + 140 + 200 + 70 + 60 + 320 + 90;
-    if (kHistoryDialogMinWidthDip < kHistoryColumnsDip) {
-        report.problems.push_back("history: dialog minimum narrower than its columns");
-    }
+    static_assert(kHistoryDialogMinWidthDip >= kHistoryColumnsDip,
+                  "the history dialog must be at least as wide as its eight columns");
     return report;
 }
 
