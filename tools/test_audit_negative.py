@@ -18,19 +18,20 @@ import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 AUDIT = REPO / "tools" / "check_licences.py"
+ASSETS_AUDIT = REPO / "tools" / "check_assets.py"
 
 passed = 0
 failed = 0
 
 
-def run_audit() -> tuple[bool, str]:
-    r = subprocess.run([sys.executable, str(AUDIT)], capture_output=True, text=True, cwd=REPO)
+def run_audit(tool: pathlib.Path = AUDIT) -> tuple[bool, str]:
+    r = subprocess.run([sys.executable, str(tool)], capture_output=True, text=True, cwd=REPO)
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
-def check(name: str, expect_pass: bool, must_mention: str = "") -> None:
+def check(name: str, expect_pass: bool, must_mention: str = "", tool: pathlib.Path = AUDIT) -> None:
     global passed, failed
-    ok, out = run_audit()
+    ok, out = run_audit(tool)
     good = (ok == expect_pass) and (must_mention in out if must_mention else True)
     if good:
         passed += 1
@@ -144,8 +145,41 @@ def main() -> int:
     finally:
         probe.unlink(missing_ok=True)
 
+    # 9-12. The asset audit (P6-T12). An asset nobody registered is the exact failure the
+    # register exists to prevent, and "the register matches itself" would not notice it.
+    stray = REPO / "res" / "assets" / "zzz_stray.png"
+    try:
+        stray.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+        check("unregistered shipped asset is caught", False, "not registered", ASSETS_AUDIT)
+    finally:
+        stray.unlink(missing_ok=True)
+
+    register = REPO / "res" / "assets" / "asset_register.json"
+    with with_backup(register):
+        data = json.loads(register.read_text(encoding="utf-8"))
+        if data.get("assets"):
+            data["assets"][0]["sha256"] = "0" * 64
+        register.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        check("stale asset hash is caught", False, "does not match the file on disk", ASSETS_AUDIT)
+
+    with with_backup(register):
+        data = json.loads(register.read_text(encoding="utf-8"))
+        if data.get("assets"):
+            data["assets"][0]["license"] = "GPL-3.0"
+        register.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        check("non-permissive asset licence is caught", False, "not on the asset allowlist", ASSETS_AUDIT)
+
+    blob_probe = REPO / "src" / "ui" / "zzz_blob_probe.hpp"
+    try:
+        blob_probe.write_text("// probe\nstatic const unsigned char blob[] = {\n" +
+                              ", ".join(["0x41"] * 80) + "\n};\n", encoding="utf-8")
+        check("artwork embedded in source is caught", False, "embedded binary blob", ASSETS_AUDIT)
+    finally:
+        blob_probe.unlink(missing_ok=True)
+
     # Everything restored.
     check("tree restored, audit passes again", True)
+    check("tree restored, asset audit passes again", True, tool=ASSETS_AUDIT)
 
     print(f"\nSummary: {passed}/{passed + failed} passed.")
     return 0 if failed == 0 else 1

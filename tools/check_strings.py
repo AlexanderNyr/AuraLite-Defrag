@@ -6,11 +6,16 @@ import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
-FORBIDDEN_TERMS = [
-    re.compile(r"\bdefraggler\b", re.IGNORECASE),
-    re.compile(r"\bpiriform\b", re.IGNORECASE),
-    re.compile(r"\bccleaner\b", re.IGNORECASE),
-]
+# P6-T12 widened the list: the original three names were the ones this project was most
+# obviously at risk of resembling, not the only ones. The list lives here, in tools/, because
+# tools/ is not scanned - a register that trips its own scan is unusable (see
+# docs/cleanroom/terminology_register.md). src/ui/demo_model.hpp carries the same list
+# rot13-encoded for runtime checks, and the unit suite decodes it to prove the two agree.
+FORBIDDEN_TERMS = [re.compile(r"\b" + term + r"\b", re.IGNORECASE) for term in [
+    "defraggler", "piriform", "ccleaner", "auslogics", "iobit", "smartdefrag", "perfectdisk",
+    "diskeeper", "ultradefrag", "jkdefrag", "puran", "mydfrag", "raxco", "condusiv",
+    "ashampoo", "glary",
+]]
 
 SCAN_DIRS = ["src", "res", "tests", "packaging", "docs"]
 

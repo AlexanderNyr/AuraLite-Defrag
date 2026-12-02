@@ -57,24 +57,29 @@ HRESULT D2DRenderer::EnsureDeviceResources(HWND hwnd) {
 }
 
 void D2DRenderer::DiscardResources() {
+    if (mapBitmap_) { mapBitmap_->Release(); mapBitmap_ = nullptr; }
+    cache_.Reset();
     if (backBuffer_) { backBuffer_->Release(); backBuffer_ = nullptr; }
     if (hwndTarget_) { hwndTarget_->Release(); hwndTarget_ = nullptr; }
 }
 
 void D2DRenderer::Resize(UINT width, UINT height) {
-    if (hwndTarget_) {
-        hwndTarget_->Resize(D2D1::SizeU(width > 0 ? width : 1, height > 0 ? height : 1));
-        if (backBuffer_) { backBuffer_->Release(); backBuffer_ = nullptr; }
-        hwndTarget_->CreateCompatibleRenderTarget(&backBuffer_);
-    }
+    if (!hwndTarget_) return;
+    hwndTarget_->Resize(D2D1::SizeU(width > 0 ? width : 1, height > 0 ? height : 1));
+    // P7-T02: the offscreen buffer is the window's size, so it must be recreated; the *map*
+    // bitmap is the grid's size and survives a resize untouched. Rebuilding it here was the
+    // reason a resize cost a full re-upload.
+    if (backBuffer_) { backBuffer_->Release(); backBuffer_ = nullptr; }
+    hwndTarget_->CreateCompatibleRenderTarget(&backBuffer_);
 }
 
-void D2DRenderer::RenderClusterMap(HWND hwnd,
+bool D2DRenderer::RenderClusterMap(HWND hwnd,
                                    const ClusterGrid& grid,
                                    const ThemePalette& palette,
                                    const std::wstring& bannerText,
-                                   int zoomFactor) {
-    if (FAILED(EnsureDeviceResources(hwnd)) || !hwndTarget_) return;
+                                   int zoomFactor,
+                                   std::uint32_t bytesPerCluster) {
+    if (FAILED(EnsureDeviceResources(hwnd)) || !hwndTarget_) return false;
     ID2D1RenderTarget* rt = backBuffer_ ? static_cast<ID2D1RenderTarget*>(backBuffer_)
                                         : static_cast<ID2D1RenderTarget*>(hwndTarget_);
 
@@ -99,12 +104,19 @@ void D2DRenderer::RenderClusterMap(HWND hwnd,
         if (warnTxt) warnTxt->Release();
     }
 
+    bool servedFromCache = false;
     if (grid.cols > 0 && grid.rows > 0 && !grid.cells.empty()) {
-        // One bitmap upload instead of one FillRectangle per cell. At 4K the
-        // grid is 400x225 = 90,000 cells, and 90,000 FillRectangle calls per
-        // frame cannot be paid for on the UI thread. The pixel buffer is built
-        // at L5 (ClusterAggregator::BuildPixelBuffer) where it is unit-testable
-        // without Direct2D, then stretched to the map rectangle by the GPU.
+        // P7-T02: one bitmap upload instead of one FillRectangle per cell, and - more
+        // importantly - no upload at all when nothing changed. The cache key is the grid's
+        // revision, the palette, the grid size and the zoom: an integer compare. Hovering,
+        // focus changes and timer repaints therefore cost one DrawBitmap.
+        MapBitmapKey key{};
+        key.pixelsHash = grid.revision != 0 ? grid.revision : HashPixels(cache_.pixels);
+        key.paletteHash = HashPalette(palette);
+        key.cols = grid.cols;
+        key.rows = grid.rows;
+        key.zoom = zoomFactor;
+
         std::array<std::uint32_t, kClusterCategoryCount> paletteAbgr{};
         for (std::size_t i = 0; i < kClusterCategoryCount; ++i) {
             const RgbColor c = palette.clusterColors[i];
@@ -117,29 +129,54 @@ void D2DRenderer::RenderClusterMap(HWND hwnd,
                                      (static_cast<std::uint32_t>(bg.g) << 8) |
                                      static_cast<std::uint32_t>(bg.b);
 
-        const auto pixels = ClusterAggregator::BuildPixelBuffer(grid, paletteAbgr, bgAbgr);
-
-        const float pad = 8.0f;
-        const float mapW = (sz.width - 2.0f * pad) > 10.0f ? (sz.width - 2.0f * pad) : 10.0f;
-        const float mapH = (sz.height - topOffset - 28.0f) > 10.0f ? (sz.height - topOffset - 28.0f) : 10.0f;
-
-        ID2D1Bitmap* mapBitmap = nullptr;
         const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
             96.0f, 96.0f);
-        const HRESULT made = rt->CreateBitmap(D2D1::SizeU(grid.cols, grid.rows), pixels.data(),
-                                              grid.cols * sizeof(std::uint32_t), props, &mapBitmap);
 
-        if (SUCCEEDED(made) && mapBitmap) {
-            rt->DrawBitmap(mapBitmap, D2D1::RectF(pad, topOffset, pad + mapW, topOffset + mapH),
-                           D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-            mapBitmap->Release();
+        const bool needUpload = mapBitmap_ == nullptr || cache_.NeedsUpload(key);
+        if (needUpload) {
+            auto pixels = ClusterAggregator::BuildPixelBuffer(grid, paletteAbgr, bgAbgr);
+            stats_.totalCells = pixels.size();
+
+            if (mapBitmap_ == nullptr || cache_.key.cols != key.cols || cache_.key.rows != key.rows) {
+                // Size changed (or first frame): one bitmap, one full upload.
+                if (mapBitmap_) { mapBitmap_->Release(); mapBitmap_ = nullptr; }
+                rt->CreateBitmap(D2D1::SizeU(key.cols, key.rows), pixels.data(),
+                                 key.cols * sizeof(std::uint32_t), props, &mapBitmap_);
+                stats_.lastWholeUpload = true;
+                stats_.uploadedCells = pixels.size();
+                stats_.dirtyRects = 1;
+            } else {
+                // Same size: upload only the rectangles that changed. A defragmentation paints
+                // a handful of cells per frame, not ninety thousand.
+                const auto dirty = DiffFrames(cache_.pixels, key.cols, key.rows, pixels);
+                stats_.dirtyRects = dirty.size();
+                stats_.lastWholeUpload = dirty.empty();
+                std::uint64_t cells = 0;
+                for (const auto& rect : dirty) {
+                    const D2D1_RECT_U sub = D2D1::RectU(rect.col0, rect.row0, rect.col1 + 1, rect.row1 + 1);
+                    const std::uint32_t* src =
+                        pixels.data() + static_cast<std::size_t>(rect.row0) * key.cols + rect.col0;
+                    mapBitmap_->CopyFromMemory(&sub, src, key.cols * sizeof(std::uint32_t));
+                    cells += rect.Cells();
+                }
+                stats_.uploadedCells = cells;
+            }
+            cache_.Record(key, std::move(pixels));
+            ++stats_.uploads;
         } else {
-            // Fall back to the per-cell path rather than drawing nothing.
+            ++stats_.cacheHits;
+            cache_.RecordHit();
+            servedFromCache = true;
+        }
+        ++stats_.frames;
+
+        // Fall back to the per-cell path only if the bitmap could not be created at all.
+        if (mapBitmap_ == nullptr) {
             const std::uint32_t visCols = std::max(1U, grid.cols / static_cast<std::uint32_t>(std::max(1, zoomFactor)));
             const std::uint32_t visRows = std::max(1U, grid.rows / static_cast<std::uint32_t>(std::max(1, zoomFactor)));
-            const float cellW = mapW / static_cast<float>(visCols);
-            const float cellH = mapH / static_cast<float>(visRows);
+            const float cellW = (sz.width - 16.0f) / static_cast<float>(visCols);
+            const float cellH = (sz.height - topOffset - 28.0f) / static_cast<float>(visRows);
             std::array<ID2D1SolidColorBrush*, kClusterCategoryCount> brushes{};
             for (std::size_t i = 0; i < kClusterCategoryCount; ++i) {
                 rt->CreateSolidColorBrush(ToD2D(palette.clusterColors[i]), &brushes[i]);
@@ -150,13 +187,42 @@ void D2DRenderer::RenderClusterMap(HWND hwnd,
                     if (!cell) continue;
                     auto* br = brushes[static_cast<std::size_t>(cell->dominant)];
                     if (!br) continue;
-                    const float x0 = pad + static_cast<float>(c) * cellW;
+                    const float x0 = 8.0f + static_cast<float>(c) * cellW;
                     const float y0 = topOffset + static_cast<float>(r) * cellH;
                     rt->FillRectangle(D2D1::RectF(x0, y0, x0 + cellW - 0.5f, y0 + cellH - 0.5f), br);
                 }
             }
             for (auto* b : brushes) {
                 if (b) b->Release();
+            }
+        } else {
+            const float pad = 8.0f;
+            const float labelsY = sz.height - 22.0f; // the axis strip under the map
+            const float mapW = (sz.width - 2.0f * pad) > 10.0f ? (sz.width - 2.0f * pad) : 10.0f;
+            const float mapH = (labelsY - topOffset - 4.0f) > 10.0f ? (labelsY - topOffset - 4.0f) : 10.0f;
+            rt->DrawBitmap(mapBitmap_, D2D1::RectF(pad, topOffset, pad + mapW, topOffset + mapH),
+                           D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+
+            // P7-T02: LCN axis labels. A zoomable map without coordinates is a picture.
+            if (textFormat_) {
+                const MapGeometry geometry(grid.totalClusters, static_cast<int>(grid.cols),
+                                           static_cast<int>(grid.rows),
+                                           std::max(1, zoomFactor), 0);
+                const auto labels = BuildLcnAxisLabels(geometry, bytesPerCluster, 5);
+                ID2D1SolidColorBrush* labelBrush = nullptr;
+                rt->CreateSolidColorBrush(ToD2D(palette.textSecondary), &labelBrush);
+                if (labelBrush) {
+                    for (const auto& label : labels) {
+                        const std::wstring text(label.text.begin(), label.text.end());
+                        const float centre = pad + mapW * static_cast<float>(label.fraction);
+                        const float half = 24.0f;
+                        const float left = std::min(std::max(centre - half, pad), pad + mapW - 2.0f * half);
+                        rt->DrawText(text.c_str(), static_cast<UINT32>(text.size()), textFormat_,
+                                     D2D1::RectF(left, labelsY, left + 2.0f * half, labelsY + 18.0f),
+                                     labelBrush);
+                    }
+                    labelBrush->Release();
+                }
             }
         }
     }
@@ -174,6 +240,7 @@ void D2DRenderer::RenderClusterMap(HWND hwnd,
     if (hr == D2DERR_RECREATE_TARGET) {
         DiscardResources();
     }
+    return !servedFromCache;
 }
 
 #endif

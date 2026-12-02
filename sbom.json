@@ -87,12 +87,12 @@
   "resources": [
     {
       "file": "res/strings/ids.h",
-      "sha256": "c70217922fc76c6be35858b36b8d3b961970b929ae5ddaa854f465da5dd8a8c8"
+      "sha256": "75d5b468c6bdec202eee73bcf8f5104fe060fec1352f0dada27905eebfdd9cb9"
     },
     {
       "file": "res/strings/en-US.rc",
-      "sha256": "50c0f134af13c20a210cd08ec7c9cdb3697d374d915c0b3736ef96deeb751355"
+      "sha256": "e43cd22829834ce0921a0a4872b1a1bf527ab92cc3778c28ca1b1ff407862fc9"
     }
   ],
-  "sourceFileCount": 97
+  "sourceFileCount": 113
 }

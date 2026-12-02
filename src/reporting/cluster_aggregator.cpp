@@ -1,5 +1,7 @@
 #include "reporting/cluster_aggregator.hpp"
 
+#include <atomic>
+
 #include <algorithm>
 #include <unordered_map>
 
@@ -73,7 +75,11 @@ ClusterGrid ClusterAggregator::BuildGrid(const AnalysisSnapshot& snapshot,
                                          std::uint32_t rows,
                                          FileId selectedFileId,
                                          FileId activeFileId) {
+    // Each build is a new revision, so a view can tell "same grid" from "new grid" without
+    // comparing the cells (P7-T02).
+    static std::atomic<std::uint64_t> revisionCounter{0};
     ClusterGrid grid{};
+    grid.revision = revisionCounter.fetch_add(1, std::memory_order_relaxed) + 1;
     grid.cols = std::clamp(cols, 1U, 400U);
     grid.rows = std::clamp(rows, 1U, 200U);
     grid.totalClusters = snapshot.geometry.totalClusters;

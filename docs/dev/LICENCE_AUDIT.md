@@ -39,7 +39,7 @@ project has **zero third-party library dependencies**, which is what makes the
 "no GPL" claim true by construction rather than by assertion. The complete set
 is C++20 standard headers plus `windows.h`, `winioctl.h`, `d2d1.h`, `dwrite.h`,
 `wincodec.h`, `taskschd.h`, `commctrl.h`, `commdlg.h`, `comutil.h`, `shlwapi.h`,
-`shobjidl.h`, `shellapi.h`, and POSIX `unistd.h`, `fcntl.h`, `sys/stat.h`,
+`shobjidl.h`, `shellapi.h`, `dbt.h` (volume arrival/removal notifications), and POSIX `unistd.h`, `fcntl.h`, `sys/stat.h`,
 `sys/types.h`, `sys/wait.h`.
 
 ## Proving the audit is not vacuous

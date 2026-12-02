@@ -1,4 +1,5 @@
 #include "backend/emulator/emulator_backend.hpp"
+#include "core/domain_counters.hpp"
 #include "core/error_catalog.hpp"
 
 #include <algorithm>
@@ -21,6 +22,9 @@ std::uint64_t DeterministicRng::Range(std::uint64_t lo, std::uint64_t hi) noexce
 EmulatorBackend::EmulatorBackend(EmulatorConfig config)
     : config_(std::move(config)),
       mediaDetector_(config_.mediaClass, config_.mediaEvidence) {
+    // P6-T12: the simulation side of the same audit. This backend opens nothing, and the
+    // counter is what proves the demo actually ran rather than quietly did nothing.
+    NoteSimulationVolumeOpen();
     const ClusterCount total = config_.geometry.totalClusters;
     bitmap_.startLcn = 0;
     bitmap_.totalClusters = total;

@@ -38,6 +38,10 @@ ThemePalette GetThemePalette(ThemeMode mode) noexcept {
         p.accent = {56, 189, 248};
         p.warningBg = {120, 53, 15};
         p.warningText = {254, 243, 199};
+        p.selectionBg = {29, 78, 216};     // #1D4ED8
+        p.selectionText = {239, 246, 255}; // #EFF6FF (contrast > 8:1 on the selection)
+        p.statusBg = {30, 41, 59};
+        p.statusText = {226, 232, 240};
         p.clusterColors = {{
             {30, 41, 59},    // Free
             {56, 189, 248},  // UsedContiguous
@@ -45,7 +49,7 @@ ThemePalette GetThemePalette(ThemeMode mode) noexcept {
             {100, 116, 139}, // UnmovableSystem
             {167, 139, 250}, // MftZone
             {124, 58, 237},  // Mft
-            {71, 85, 105},   // Excluded
+            {148, 163, 184},  // Excluded (was #475569: 2.4:1 on the pane, below the 3:1 floor)
             {250, 204, 21},  // SelectedFile
             {16, 185, 129},  // BeingProcessed
         }};
@@ -58,19 +62,71 @@ ThemePalette GetThemePalette(ThemeMode mode) noexcept {
         p.accent = {2, 132, 199};
         p.warningBg = {254, 243, 199};
         p.warningText = {120, 53, 15};
+        p.selectionBg = {219, 234, 254}; // #DBEAFE
+        p.selectionText = {15, 23, 42};  // #0F172A (contrast > 12:1)
+        p.statusBg = {241, 245, 249};
+        p.statusText = {30, 41, 59};
         p.clusterColors = {{
             {241, 245, 249}, // Free
-            {14, 165, 233},  // UsedContiguous
+            {3, 105, 161},   // UsedContiguous (was #0EA5E9: 2.6:1 on the pane)
             {220, 38, 38},   // Fragmented
             {100, 116, 139}, // UnmovableSystem
-            {196, 181, 253}, // MftZone
+            {124, 58, 237},  // MftZone (was #C4B5FD: 1.8:1 on the pane)
             {109, 40, 217},  // Mft
-            {148, 163, 184}, // Excluded
-            {234, 179, 8},   // SelectedFile
+            {100, 116, 139}, // Excluded (was #94A3B8: 2.5:1 on the pane)
+            {161, 98, 7},    // SelectedFile (was #EAB308: 1.8:1 on the pane)
             {5, 150, 105},   // BeingProcessed
         }};
     }
     return p;
+}
+
+ThemePalette GetHighContrastPalette(const SystemThemeColors& system) noexcept {
+    ThemePalette p{};
+    p.mode = ThemeMode::Light; // the mode is irrelevant here; the flag below says so
+    p.highContrast = true;
+    p.windowBg = system.window;
+    // Every surface uses the same background: in high contrast a second "panel" shade is
+    // exactly the subtle difference the mode exists to remove.
+    p.panelBg = system.window;
+    p.textPrimary = system.windowText;
+    p.textSecondary = system.grayText;
+    p.border = system.windowText;
+    p.accent = system.highlight;
+    p.warningBg = system.window;
+    p.warningText = system.windowText;
+    p.selectionBg = system.highlight;
+    // Windows' own default pair is #0078D7 with white text, which is 4.4989:1 - a hair under
+    // the 4.5 floor. Rather than invent a third colour in a mode whose point is "use my
+    // colours", take whichever of the two system text colours reads better on the highlight.
+    const bool highlightTextBetter = ComputeContrastRatio(system.highlightText, system.highlight) >=
+                                     ComputeContrastRatio(system.windowText, system.highlight);
+    p.selectionText = highlightTextBetter ? system.highlightText : system.windowText;
+    p.statusBg = system.buttonFace;
+    p.statusText = system.buttonText;
+
+    // The map cannot rely on hue in high contrast, so it collapses to four system colours and
+    // the legend carries the meaning. A user who ran the map by colour alone would be lost
+    // either way; a user with the mode on gets the strongest distinction the system offers.
+    p.clusterColors = {{
+        system.window,        // Free
+        system.windowText,    // UsedContiguous
+        system.highlight,     // Fragmented
+        system.grayText,      // UnmovableSystem
+        system.grayText,      // MftZone
+        system.windowText,    // Mft
+        system.grayText,      // Excluded
+        system.highlight,     // SelectedFile
+        system.buttonText,    // BeingProcessed (the button text colour is the fourth
+                              // system colour, so it is never the window background)
+    }};
+    return p;
+}
+
+ThemePalette ResolveThemePalette(ThemeMode mode, bool systemHighContrast,
+                                 const SystemThemeColors& system) noexcept {
+    if (systemHighContrast) return GetHighContrastPalette(system);
+    return GetThemePalette(mode);
 }
 
 } // namespace auralite

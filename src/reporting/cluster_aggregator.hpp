@@ -38,6 +38,11 @@ struct ClusterGrid {
     std::uint32_t rows{100};
     ClusterCount totalClusters{0};
     ClusterCount clustersPerCell{1};
+    // P7-T02: a revision number, bumped by every BuildGrid. The renderer keys its bitmap cache
+    // on it, so "has this grid changed?" is an integer compare instead of a re-hash of every
+    // painted cell. Without it the window re-uploads the whole map on every paint - including
+    // the paint caused by moving the mouse.
+    std::uint64_t revision{0};
     std::vector<ClusterCell> cells;
 
     // Hit-test data for the files that are dominant somewhere on the map.

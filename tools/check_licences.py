@@ -71,6 +71,9 @@ CPP_STANDARD = {
 SYSTEM_PREFIXES = (
     "sys/", "windows", "winioctl", "winnt", "wincodec", "d2d1", "dwrite",
     "commctrl", "commdlg", "comutil", "shlwapi", "shobjidl", "shellapi", "taskschd",
+    # P6-T02: WM_DEVICECHANGE and the DBT_* arrival/removal notifications are declared
+    # in dbt.h, which is part of the Windows SDK like the rest of this list.
+    "dbt",
     "unistd", "fcntl", "pthread", "signal", "malloc", "errno", "time", "math",
     "io.h", "windef", "winbase", "winuser", "ntstatus", "sddl", "aclapi",
     "bitlocker", "winternl", "processthreadsapi", "synchapi", "fileapi",

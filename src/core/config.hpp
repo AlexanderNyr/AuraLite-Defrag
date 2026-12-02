@@ -58,6 +58,10 @@ struct AppConfig {
     // Tray & notifications
     bool minimizeToTray{false};
     bool notifyOnComplete{true};
+    // Quiet hours, in local time. A window that crosses midnight is the common case; equal
+    // values mean "no quiet window", not "always quiet".
+    std::uint32_t quietHoursStartHour{22};
+    std::uint32_t quietHoursEndHour{7};
 
     // Verification sampling
     bool verifyChecksumsSample{true};

@@ -163,9 +163,12 @@ docs-negative:
 audit-negative:
 	python3 tools/test_audit_negative.py
 
+# P6-T12: the asset audit is part of `audit`, not a separate habit. A provenance check
+# nobody runs is a provenance claim nobody checked.
 audit:
 	python3 tools/check_layers.py
 	python3 tools/check_strings.py
+	python3 tools/check_assets.py
 	python3 tools/check_licences.py
 
 # Parses the Windows-only translation units with a mingw cross compiler. They sit

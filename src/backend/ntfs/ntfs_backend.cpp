@@ -1,4 +1,5 @@
 #include "backend/ntfs/ntfs_backend.hpp"
+#include "core/domain_counters.hpp"
 #include "core/error_catalog.hpp"
 #include "backend/ntfs/mft/mft_scan.hpp"
 #include "core/path_tree.hpp"
@@ -27,6 +28,9 @@ constexpr std::uint64_t kMftCanonicalReference = 1ULL << 48;
 
 RealNtfsBackend::RealNtfsBackend(VolumeId volumeId)
     : volumeId_(std::move(volumeId)) {
+    // P6-T12 (R-055): every real volume the process touches passes through here, so this is
+    // the one place the demo-mode criterion "0 real volume handles opened" can be counted.
+    NoteRealVolumeHandleOpen();
     // Both engines must produce the same census; AURALITE_SCAN_ENGINE exists so
     // that claim can be checked on a real volume instead of being asserted.
     wchar_t engine[16]{};

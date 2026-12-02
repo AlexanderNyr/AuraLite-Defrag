@@ -27,7 +27,8 @@ Result<AppConfig> ParseConfigJson(std::string_view jsonText) {
         "schemaVersion", "theme", "fullDefragThresholdPct", "largeFileThresholdBytes",
         "quickDefragMinFragments", "quickDefragMinSizeBytes", "mapCols", "mapRows",
         "logRetentionDays", "maxHistoryOperations", "logMaxFileBytes", "logMaxRotations",
-        "verboseLogPaths", "minimizeToTray", "notifyOnComplete", "verifyChecksumsSample",
+        "verboseLogPaths", "minimizeToTray", "notifyOnComplete", "quietHoursStartHour",
+        "quietHoursEndHour", "verifyChecksumsSample",
         "exclusions"
     };
     if (!ValidateAllowedKeys(obj, allowed, unknownKey)) {
@@ -136,6 +137,18 @@ Result<AppConfig> ParseConfigJson(std::string_view jsonText) {
         if (!nc->IsBool()) return Result<AppConfig>::Failure(MakeError(ErrorCode::E_CONFIG_SCHEMA));
         cfg.notifyOnComplete = nc->AsBool();
     }
+    if (const auto* qs = parsed.Value().Find("quietHoursStartHour")) {
+        if (!qs->IsInt() || qs->AsInt() < 0 || qs->AsInt() > 23) {
+            return Result<AppConfig>::Failure(MakeError(ErrorCode::E_CONFIG_SCHEMA, {}, 0, 0, "quietHoursStartHour invalid"));
+        }
+        cfg.quietHoursStartHour = static_cast<std::uint32_t>(qs->AsInt());
+    }
+    if (const auto* qe = parsed.Value().Find("quietHoursEndHour")) {
+        if (!qe->IsInt() || qe->AsInt() < 0 || qe->AsInt() > 23) {
+            return Result<AppConfig>::Failure(MakeError(ErrorCode::E_CONFIG_SCHEMA, {}, 0, 0, "quietHoursEndHour invalid"));
+        }
+        cfg.quietHoursEndHour = static_cast<std::uint32_t>(qe->AsInt());
+    }
     if (const auto* vc = parsed.Value().Find("verifyChecksumsSample")) {
         if (!vc->IsBool()) return Result<AppConfig>::Failure(MakeError(ErrorCode::E_CONFIG_SCHEMA));
         cfg.verifyChecksumsSample = vc->AsBool();
@@ -198,6 +211,8 @@ std::string SerializeConfigJson(const AppConfig& cfg) {
     root["verboseLogPaths"] = JsonValue{cfg.verboseLogPaths};
     root["minimizeToTray"] = JsonValue{cfg.minimizeToTray};
     root["notifyOnComplete"] = JsonValue{cfg.notifyOnComplete};
+    root["quietHoursStartHour"] = JsonValue{static_cast<std::int64_t>(cfg.quietHoursStartHour)};
+    root["quietHoursEndHour"] = JsonValue{static_cast<std::int64_t>(cfg.quietHoursEndHour)};
     root["verifyChecksumsSample"] = JsonValue{cfg.verifyChecksumsSample};
 
     JsonArray exArr;
