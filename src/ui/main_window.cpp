@@ -13,6 +13,7 @@
 #include "ui/type_colors.hpp"
 #include "ui/wic_exporter.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 
 #ifdef _WIN32
@@ -28,6 +29,20 @@ namespace auralite {
 #ifdef _WIN32
 
 namespace {
+
+// Copy a std::wstring into a fixed-size wide buffer, always terminating.
+//
+// std::wcsncpy is on MSVC's C4996 list (the Windows build treats that as an error) and it
+// also does not terminate the buffer when the source is longer than the destination - the
+// tooltip and the balloon text are user-facing sizes, so that is a real truncation hazard,
+// not a style issue. This does the one thing both the compiler and the user need.
+template <std::size_t N>
+void CopyWideBuffer(wchar_t (&destination)[N], const std::wstring& source) noexcept {
+    static_assert(N > 0, "a buffer with no room cannot hold a string");
+    const std::size_t count = source.size() < N - 1 ? source.size() : N - 1;
+    std::copy_n(source.data(), count, destination);
+    destination[count] = L'\0';
+}
 
 constexpr UINT WM_AURALITE_SNAPSHOT = WM_APP + 101;
 constexpr UINT WM_AURALITE_OP_DONE = WM_APP + 102;
@@ -538,7 +553,7 @@ void MainWindow::CreateTrayIcon() {
     trayData_.hIcon = trayIcon_;
     const std::wstring tip = Win32Platform::Utf8ToWide(
         TrayMenuModel::Tooltip(RedactPaths(CurrentStateSentence())));
-    ::wcsncpy(trayData_.szTip, tip.c_str(), std::size(trayData_.szTip) - 1);
+    CopyWideBuffer(trayData_.szTip, tip);
     trayAdded_ = ::Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
 }
 
@@ -546,7 +561,7 @@ void MainWindow::UpdateTrayIcon() {
     if (!trayAdded_) return;
     const std::wstring tip = Win32Platform::Utf8ToWide(
         TrayMenuModel::Tooltip(RedactPaths(CurrentStateSentence())));
-    ::wcsncpy(trayData_.szTip, tip.c_str(), std::size(trayData_.szTip) - 1);
+    CopyWideBuffer(trayData_.szTip, tip);
     trayData_.uFlags = NIF_TIP | NIF_ICON;
     ::Shell_NotifyIconW(NIM_MODIFY, &trayData_);
 }
@@ -565,8 +580,8 @@ void MainWindow::ShowTrayBalloon(const NotificationMessage& message) {
     if (!trayAdded_) return;
     const std::wstring title = Win32Platform::Utf8ToWide(std::string(StringTable::Lookup(message.titleKey)));
     const std::wstring body = Win32Platform::Utf8ToWide(message.body);
-    ::wcsncpy(trayData_.szInfoTitle, title.c_str(), std::size(trayData_.szInfoTitle) - 1);
-    ::wcsncpy(trayData_.szInfo, body.c_str(), std::size(trayData_.szInfo) - 1);
+    CopyWideBuffer(trayData_.szInfoTitle, title);
+    CopyWideBuffer(trayData_.szInfo, body);
     trayData_.dwInfoFlags = message.severity == NotificationSeverity::Error
                                 ? NIIF_ERROR
                                 : (message.severity == NotificationSeverity::Warning ? NIIF_WARNING : NIIF_INFO);
@@ -1960,7 +1975,8 @@ std::filesystem::path HistoryFilePath() {
     return exeDir / "auralite-history.json";
 }
 
-void LayoutHistoryDialog(HWND hwnd, int width, int height) {
+// The window handle is not needed: every control it moves is a member of g_history.
+void LayoutHistoryDialog(int width, int height) {
     const int margin = 10;
     const int rowH = 24;
     ::MoveWindow(g_history.search, margin, margin, std::max<int>(160, width / 3), rowH, TRUE);
@@ -2047,7 +2063,7 @@ LRESULT CALLBACK HistoryWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_SIZE:
-            LayoutHistoryDialog(hwnd, LOWORD(lParam), HIWORD(lParam));
+            LayoutHistoryDialog(LOWORD(lParam), HIWORD(lParam));
             return 0;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
